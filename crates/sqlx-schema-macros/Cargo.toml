@@ -1,0 +1,24 @@
+[package]
+name = "sqlx-schema-macros"
+description = "The embed_migrations! macro of sqlx-schema. Use it through the sqlx-schema crate."
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+sqlx-schema-layout.workspace = true
+
+[dev-dependencies]
+# Compile-fail tests of embed_migrations! (tests/compile_fail.rs).
+trybuild = "1"
+
+[lints]
+workspace = true

@@ -1,0 +1,9 @@
+error: migrations directory has problems:
+         - migration r1_0001_create_person: invalid migration file name `up.sql`: second part must be `pre`, `post` or `abort` (expected up|down.pre|post[.<number>].sql or up|down.abort.sql)
+
+ --> tests/ui/misnamed_file.rs:2:24
+  |
+2 | const MIGRATIONS: () = sqlx_schema_macros::embed_migrations!("fixtures/misnamed_file");
+  |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the macro `sqlx_schema_macros::embed_migrations` (in Nightly builds, run with -Z macro-backtrace for more info)

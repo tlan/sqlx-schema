@@ -1,0 +1,9 @@
+error: migrations directory has problems:
+         - `notes.txt` is not a directory; each migration is a directory
+
+ --> tests/ui/not_a_directory.rs:2:24
+  |
+2 | const MIGRATIONS: () = sqlx_schema_macros::embed_migrations!("fixtures/not_a_directory");
+  |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the macro `sqlx_schema_macros::embed_migrations` (in Nightly builds, run with -Z macro-backtrace for more info)

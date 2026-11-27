@@ -1,0 +1,9 @@
+error: migrations directory has problems:
+         - migration r1_0001_create_person: `up.pre.sql` has the same direction, phase and order as another file (an unnumbered file counts as number 1)
+
+ --> tests/ui/duplicate_order.rs:2:24
+  |
+2 | const MIGRATIONS: () = sqlx_schema_macros::embed_migrations!("fixtures/duplicate_order");
+  |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the macro `sqlx_schema_macros::embed_migrations` (in Nightly builds, run with -Z macro-backtrace for more info)

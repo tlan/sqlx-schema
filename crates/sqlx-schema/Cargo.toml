@@ -1,0 +1,40 @@
+[package]
+name = "sqlx-schema"
+description = "PostgreSQL migrations organised as a release tree of migrations (pre SQL, Rust code, post SQL) with resume, abort, verification and squashing."
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = ["sql-analysis"]
+# Detect dependencies between migrations by parsing their SQL with PostgreSQL's
+# parser (pg_query). Building it needs a C compiler and libclang (bindgen).
+# Without it, every migration is assumed to depend on all earlier ones.
+sql-analysis = ["dep:pg_query"]
+# Start a throwaway PostgreSQL for verification (`verify --embedded`).
+embedded = ["dep:postgresql_embedded"]
+# Bundle the PostgreSQL binaries into the executable at build time (no download at runtime).
+embedded-bundled = ["embedded", "postgresql_embedded/bundled"]
+
+[dependencies]
+async-trait.workspace = true
+clap.workspace = true
+sqlx-schema-macros.workspace = true
+sqlx-schema-layout.workspace = true
+pg_query = { workspace = true, optional = true }
+postgresql_embedded = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

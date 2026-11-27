@@ -1,0 +1,9 @@
+error: migrations directory has problems:
+         - migration id `R1-Create-Person` may only contain lowercase letters, digits and `_`
+
+ --> tests/ui/bad_migration_id.rs:2:24
+  |
+2 | const MIGRATIONS: () = sqlx_schema_macros::embed_migrations!("fixtures/bad_migration_id");
+  |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the macro `sqlx_schema_macros::embed_migrations` (in Nightly builds, run with -Z macro-backtrace for more info)

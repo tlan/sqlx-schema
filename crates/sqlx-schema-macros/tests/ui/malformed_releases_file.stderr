@@ -1,0 +1,12 @@
+error: releases.toml has problems:
+         - [[release]] number 1: `name` is missing
+         - [[release]] number 1: `parent` must be a string
+         - [[release]] number 1: `migrations` must be an array of strings
+         - [development] is missing
+
+ --> tests/ui/malformed_releases_file.rs:2:24
+  |
+2 | const MIGRATIONS: () = sqlx_schema_macros::embed_migrations!("fixtures/malformed_releases_file");
+  |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the macro `sqlx_schema_macros::embed_migrations` (in Nightly builds, run with -Z macro-backtrace for more info)

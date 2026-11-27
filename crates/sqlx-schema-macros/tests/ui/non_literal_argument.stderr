@@ -1,0 +1,55 @@
+error: expected a string literal path, e.g. embed_migrations!("migrations")
+ --> tests/ui/non_literal_argument.rs:4:22
+  |
+4 | const CONSTANT: () = sqlx_schema_macros::embed_migrations!(PATH);
+  |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the macro `sqlx_schema_macros::embed_migrations` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: expected a string literal path, e.g. embed_migrations!("migrations")
+ --> tests/ui/non_literal_argument.rs:5:26
+  |
+5 | const NESTED_MACRO: () = sqlx_schema_macros::embed_migrations!(concat!("migr", "ations"));
+  |                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the macro `sqlx_schema_macros::embed_migrations` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: expected a string literal path, e.g. embed_migrations!("migrations")
+ --> tests/ui/non_literal_argument.rs:6:26
+  |
+6 | const TWO_LITERALS: () = sqlx_schema_macros::embed_migrations!("migrations", "more");
+  |                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the macro `sqlx_schema_macros::embed_migrations` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: expected a string literal path, e.g. embed_migrations!("migrations")
+ --> tests/ui/non_literal_argument.rs:7:20
+  |
+7 | const NUMBER: () = sqlx_schema_macros::embed_migrations!(7);
+  |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the macro `sqlx_schema_macros::embed_migrations` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: expected a string literal path, e.g. embed_migrations!("migrations")
+ --> tests/ui/non_literal_argument.rs:8:21
+  |
+8 | const NOTHING: () = sqlx_schema_macros::embed_migrations!();
+  |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the macro `sqlx_schema_macros::embed_migrations` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: expected a string literal path, e.g. embed_migrations!("migrations")
+ --> tests/ui/non_literal_argument.rs:9:24
+  |
+9 | const RAW_STRING: () = sqlx_schema_macros::embed_migrations!(r"migrations");
+  |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the macro `sqlx_schema_macros::embed_migrations` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: expected a string literal path, e.g. embed_migrations!("migrations")
+  --> tests/ui/non_literal_argument.rs:10:20
+   |
+10 | const ESCAPE: () = sqlx_schema_macros::embed_migrations!("migra\tions");
+   |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the macro `sqlx_schema_macros::embed_migrations` (in Nightly builds, run with -Z macro-backtrace for more info)

@@ -1,0 +1,9 @@
+error: migrations directory has problems:
+         - migration r1_0001_create_person: migration.toml: [[depends_on]] number 1: `reason` is missing
+
+ --> tests/ui/malformed_migration_file.rs:2:24
+  |
+2 | const MIGRATIONS: () = sqlx_schema_macros::embed_migrations!("fixtures/malformed_migration_file");
+  |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the macro `sqlx_schema_macros::embed_migrations` (in Nightly builds, run with -Z macro-backtrace for more info)

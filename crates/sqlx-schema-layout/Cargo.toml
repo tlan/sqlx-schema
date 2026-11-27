@@ -1,0 +1,17 @@
+[package]
+name = "sqlx-schema-layout"
+description = "The on-disk layout of sqlx-schema migrations (migration directories and releases.toml), shared by its macro and runtime. Use it through the sqlx-schema crate."
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+toml_edit = "0.25"
+
+[lints]
+workspace = true

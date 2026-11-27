@@ -1,0 +1,1 @@
+-- The Rust code collapses whitespace in document bodies and re-seals each row.

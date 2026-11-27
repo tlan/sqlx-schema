@@ -1,0 +1,4 @@
+# Dependencies the SQL files do not show.
+[[depends_on]]
+migration = "r2_0001_split_name"
+reason = "the Rust code (NormalizeNames) reads and rewrites person.first_name and last_name, which r2_0001 creates and fills"

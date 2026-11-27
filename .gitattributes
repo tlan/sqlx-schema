@@ -1,0 +1,4 @@
+# Every text file is LF in every checkout. Migration files matter most: they
+# are checksummed when applied (the checksum also treats CRLF as LF, as a
+# second line of defence). Binary files are detected and left alone.
+* text=auto eol=lf
