@@ -15,6 +15,11 @@ impl Problems {
         Problems::default()
     }
 
+    /// Just `problem`.
+    pub fn one(problem: impl Into<String>) -> Self {
+        Problems { list: vec![problem.into()] }
+    }
+
     /// Record one problem.
     pub fn push(&mut self, problem: impl Into<String>) {
         self.list.push(problem.into());
@@ -26,7 +31,7 @@ impl Problems {
     }
 
     /// Record `problems` found in a part of the whole, each prefixed with
-    /// `context` (e.g. `migration r1_0001_create_person`).
+    /// `context` (e.g. `migration 0001_create_person`).
     pub fn extend_in(&mut self, context: &str, problems: impl IntoIterator<Item = String>) {
         self.list.extend(problems.into_iter().map(|problem| format!("{context}: {problem}")));
     }
@@ -51,14 +56,19 @@ impl Problems {
         self.list
     }
 
+    /// The problems on one line, separated by `separator` (e.g. `"; "`).
+    pub fn join(&self, separator: &str) -> String {
+        self.list.join(separator)
+    }
+
     /// `Ok(value)` when nothing was recorded, else the error `to_error`
     /// makes from the problems.
     pub fn into_result<Value, Failure>(
         self,
         value: Value,
-        to_error: impl FnOnce(Vec<String>) -> Failure,
+        to_error: impl FnOnce(Problems) -> Failure,
     ) -> Result<Value, Failure> {
-        if self.list.is_empty() { Ok(value) } else { Err(to_error(self.list)) }
+        if self.list.is_empty() { Ok(value) } else { Err(to_error(self)) }
     }
 }
 
@@ -69,6 +79,30 @@ impl fmt::Display for Problems {
             writeln!(formatter, "  - {problem}")?;
         }
         Ok(())
+    }
+}
+
+impl FromIterator<String> for Problems {
+    fn from_iter<Items: IntoIterator<Item = String>>(items: Items) -> Self {
+        Problems { list: items.into_iter().collect() }
+    }
+}
+
+impl IntoIterator for Problems {
+    type Item = String;
+    type IntoIter = std::vec::IntoIter<String>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.list.into_iter()
+    }
+}
+
+impl<'problems> IntoIterator for &'problems Problems {
+    type Item = &'problems str;
+    type IntoIter = std::iter::Map<std::slice::Iter<'problems, String>, fn(&String) -> &str>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.list.iter().map(String::as_str as fn(&String) -> &str)
     }
 }
 

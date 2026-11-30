@@ -1,35 +1,51 @@
-//! The on-disk layout of `sqlx-schema` migrations, shared by the
-//! `embed_migrations!` macro (at compile time) and the runtime (squash
-//! proposals). Applications use it through `sqlx-schema`.
+//! The on-disk layout of `sqlx-schema` migrations, shared by the macros
+//! `catalog!` and `embed_migrations!` (at compile time), the runtime (release
+//! cuts, squash and release proposals, retirement) and the `sqlx-schema`
+//! command (scaffolding). Applications use it through `sqlx-schema`.
 //!
 //! ```text
-//! migrations/
-//!   releases.toml           the release tree and satisfies links (see [`releases`])
-//!   r2_0001_split_name/     one directory per migration (see [`files`])
-//!     migration.toml        optional: declared dependencies (see [`manifest`])
-//!     up.pre.sql
-//!     up.post.sql
-//!     down.pre.sql
-//!   proposals/R4/           squash proposals under review, not migrations
+//! <crate>/
+//!   sqlx-schema.toml        the settings and release tree (see [`settings`])
+//!   migrations/
+//!     rel/R2/               the migrations of release R2 (see [`tree`])
+//!       0004_split_name/    one directory per migration (see [`files`])
+//!         up.pre.sql
+//!         up.post.sql
+//!         down.pre.sql
+//!     dev/                  the development migrations
+//!     proposals/R4/         squash and release proposals under review, not migrations
+//!   src/migrations/m0004_split_name.rs   a migration's Rust code (see `sqlx_schema::catalog!`)
 //! ```
+//!
+//! Migration ids follow the set's [`naming`] scheme. [`scaffold`] creates
+//! sets and migrations, and reads the project file `.sqlx-schema.toml` that
+//! lists a project's sets.
 
+pub mod code;
 pub mod files;
-pub mod manifest;
+pub mod naming;
 mod problems;
-pub mod releases;
+pub mod scaffold;
+pub mod settings;
+pub mod tree;
 
 pub use files::{
     LoadedDirectionFiles, LoadedMigration, LoadedSqlFile, MigrationDirectory, ScanError, is_valid_migration_id,
-    scan_migration_directory_at, scan_migrations_directory,
+    scan_migration_directory_at,
 };
-pub use manifest::{DeclaredDependency, MigrationManifest, MigrationManifestError};
+pub use naming::{NamingScheme, description_of};
 pub use problems::Problems;
-pub use releases::{
-    DevelopmentEntry, NewRelease, ReleaseEntry, ReleasesFile, ReleasesFileError, SatisfiesEntry, cut_release,
+pub use settings::{
+    ChecksumEntry, CopyEntry, DeclaredDependency, MigrationDependencies, NewRelease, RecordKind, ReleaseSettings,
+    ReplacedMigrations, SatisfiesEntry, Settings, SettingsEditor, SettingsError, SquashRecord, is_valid_checksum,
+    migration_token, release_name_problem,
 };
-/// Re-exported for reading and writing other TOML files of the layout (e.g.
-/// squash proposals) with the same parser.
+/// For `sqlx-schema`'s own reading and writing of the layout's TOML files
+/// (proposals) with the same parser; not part of this crate's API (its
+/// version follows `toml_edit`'s, not this crate's).
+#[doc(hidden)]
 pub use toml_edit;
+pub use tree::{MigrationFolder, MigrationTree, MigrationsLayout, ReleaseFolder, TreeError};
 
 /// SQL text as it is compared and checksummed: without a leading UTF-8 byte
 /// order mark (some Windows editors write one) and with CRLF line endings as
@@ -38,13 +54,6 @@ pub fn normalized_sql(sql: &str) -> String {
     sql.strip_prefix('\u{feff}').unwrap_or(sql).replace("\r\n", "\n")
 }
 
-/// Name of the release tree file inside the migrations directory.
-pub const RELEASES_FILE: &str = "releases.toml";
-
-/// Name of the optional per-migration file with facts the SQL does not show,
-/// such as declared dependencies (see [`manifest`]).
-pub const MIGRATION_FILE: &str = "migration.toml";
-
-/// Name of the directory inside the migrations directory that holds squash
-/// proposals under review (`proposals/<release>/`).
+/// Name of the folder inside the migrations folder that holds squash and
+/// release proposals under review (`proposals/<release>/`).
 pub const PROPOSALS_DIRECTORY: &str = "proposals";

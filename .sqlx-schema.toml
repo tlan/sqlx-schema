@@ -1,0 +1,5 @@
+# The migration sets of this repository, for the `sqlx-schema` command.
+default = "example"
+
+[sets.example]
+crate = "examples/sqlx-schema-example"

@@ -50,9 +50,18 @@ pub struct InferredDependency {
 
 /// Infer dependencies among `ordered` migrations (id and analysis, in run
 /// order). Each migration can only depend on migrations before it.
+#[cfg(all(test, feature = "sql-analysis"))]
 pub fn infer_dependencies(ordered: &[(&str, &MigrationAnalysis)]) -> Vec<InferredDependency> {
+    infer_dependencies_from(ordered, 0)
+}
+
+/// Infer what the migrations of `ordered` (id and analysis, in run order)
+/// from index `first` on need; each is compared with everything before it.
+/// The earlier ones are left out because what they need was inferred
+/// already, e.g. for an ancestor release.
+pub fn infer_dependencies_from(ordered: &[(&str, &MigrationAnalysis)], first: usize) -> Vec<InferredDependency> {
     let mut dependencies = Vec::new();
-    for (index, (migration, analysis)) in ordered.iter().enumerate() {
+    for (index, (migration, analysis)) in ordered.iter().enumerate().skip(first) {
         let earlier = &ordered[..index];
         let later = LaterMigration::new(analysis, earlier);
         for (earlier_migration, earlier_analysis) in earlier {

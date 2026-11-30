@@ -1,4 +1,4 @@
-//! `r2_0001_split_name`: split `person.full_name` into `first_name` and
+//! `0004_split_name`: split `person.full_name` into `first_name` and
 //! `last_name`.
 //!
 //! * up.pre adds the new nullable columns.
@@ -11,7 +11,7 @@
 //! against today's schema, not the schema as it was at this migration.
 
 use sqlx_schema::sqlx::{self, Connection, PgConnection};
-use sqlx_schema::{MigrationCode, MigrationCodeResult, MigrationContext, async_trait};
+use sqlx_schema::{Execution, ExecutionMode, MigrationCode, MigrationCodeResult, MigrationContext, async_trait};
 use uuid::Uuid;
 
 /// Rows per batch transaction.
@@ -51,7 +51,15 @@ impl SplitPersonName {
     }
 }
 
-/// The code of `r2_0001_split_name`.
+/// Phased, resumable and abortable, with [`SplitName`] as its code.
+pub const EXECUTION: Execution = Execution {
+    up: ExecutionMode::Phased { resumable: true, abortable: true },
+    code: Some(|| Box::new(SplitName)),
+    ..Execution::DEFAULT
+};
+
+/// The code of `0004_split_name`.
+#[derive(Debug)]
 pub struct SplitName;
 
 impl SplitName {

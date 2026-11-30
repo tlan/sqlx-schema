@@ -15,6 +15,7 @@ use uuid::Uuid;
 const SEAL_KEY: &[u8] = b"example-seal-key";
 
 /// Computes and checks document seals.
+#[derive(Debug)]
 pub struct DocumentSeal;
 
 /// One version of a `document` row: what its seal covers.

@@ -9,7 +9,7 @@
 //!
 //! The parser is behind the `sql-analysis` feature (on by default), because
 //! building it needs libclang. Without the feature the types and
-//! [`infer_dependencies`] remain, but [`analyse_migration`] reports every
+//! [`infer_dependencies_from`] remain, but [`analyse_migration`] reports every
 //! file as unanalysed (see [`ANALYSIS_AVAILABLE`]).
 //!
 //! The analysis is conservative. It never guesses: a statement it cannot
@@ -25,6 +25,10 @@
 //! unqualified name matches the same name in any schema, since the search
 //! path is not known statically.
 
+// Without the `sql-analysis` feature nothing parses SQL, so the model of what
+// the parser finds is mostly unused.
+#![cfg_attr(not(feature = "sql-analysis"), allow(dead_code))]
+
 mod dependencies;
 #[cfg(feature = "sql-analysis")]
 mod references;
@@ -34,7 +38,9 @@ mod statement;
 use std::collections::BTreeSet;
 use std::fmt;
 
-pub use dependencies::{InferredDependency, infer_dependencies};
+#[cfg(all(test, feature = "sql-analysis"))]
+pub use dependencies::infer_dependencies;
+pub use dependencies::infer_dependencies_from;
 
 /// The name recorded for an object PostgreSQL names itself (an index or
 /// constraint created without a name, the sequence of a `serial` column).
@@ -90,6 +96,7 @@ impl fmt::Display for QualifiedName {
 /// and the four relation kinds are treated as the same object when their
 /// names match.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
 pub enum SqlObject {
     /// A schema.
     Schema(String),
@@ -261,6 +268,7 @@ impl fmt::Display for SqlObject {
 
 /// How a migration changes an object it defines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
 pub enum Change {
     /// Creates it (also the new name of a rename).
     Create,
@@ -283,6 +291,7 @@ pub struct Definition {
 
 /// A statement the analysis could not account for.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct UnanalysedStatement {
     /// The SQL file, e.g. `up.pre.sql`.
     pub file_name: String,
@@ -333,6 +342,7 @@ impl MigrationAnalysis {
     }
 
     /// Whether the migration defines `object` with any change.
+    #[cfg(test)]
     pub fn defines_object(&self, object: &SqlObject) -> bool {
         self.defines.iter().any(|definition| &definition.object == object)
     }
@@ -348,6 +358,7 @@ pub const TRANSACTION_CONTROL: &str = "transaction control (BEGIN, COMMIT, ROLLB
 pub const ANALYSIS_AVAILABLE: bool = cfg!(feature = "sql-analysis");
 
 /// The reason given for every file when [`ANALYSIS_AVAILABLE`] is false.
+#[cfg_attr(feature = "sql-analysis", allow(dead_code))]
 pub const ANALYSIS_NOT_BUILT: &str = "not analysed: built without the `sql-analysis` feature";
 
 /// Analyse the SQL a migration runs, given as `(file_name, sql)` in run order

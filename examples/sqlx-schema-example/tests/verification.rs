@@ -1,7 +1,8 @@
 //! Verification against a real PostgreSQL server (see `support`): the
 //! example passes, deliberately broken catalogs fail with the right check,
-//! and a squash proposal is verified, accepted (or refused) and stamped onto
-//! a development database.
+//! and a squash proposal is verified, accepted (or refused), and a
+//! development database that ran the replaced migrations is recognised (or
+//! stamped).
 
 mod squash_support;
 mod support;
@@ -10,11 +11,12 @@ use std::fs;
 
 use std::sync::Arc;
 
+use sqlx_schema::layout::RecordKind;
 use sqlx_schema::sqlx::PgConnection;
-use sqlx_schema::squash::{DraftMigration, SquashProposal};
+use sqlx_schema::squash::{DraftMigration, SquashProposal, SquashRequest, VerifiedSquash};
 use sqlx_schema::verify::{CheckOutcome, VerificationHooks, VerificationOptions, VerificationReport, Verifier};
 use sqlx_schema::{
-    CatalogDefinition, DirectionFiles, EmbeddedMigration, EmbeddedMigrations, Error, MigrationCatalog,
+    CatalogDefinition, DirectionFiles, EmbeddedMigration, EmbeddedMigrations, Error, ExecutionMode, MigrationCatalog,
     MigrationCodeResult, MigrationDefinition, ReleaseDefinition, ReleaseMatch, ReleaseName, Runner, Satisfies, SqlFile,
     async_trait,
 };
@@ -53,6 +55,11 @@ fn failures_named(report: &VerificationReport, name_part: &str) -> Vec<String> {
         .collect()
 }
 
+/// Squash the development migrations, recording what they replaced with their ids.
+fn request_r4() -> SquashRequest {
+    SquashRequest { record: RecordKind::HashAndIds }
+}
+
 #[tokio::test]
 async fn example_catalog_passes_every_check_including_crash_checks() {
     let options = VerificationOptions { crash_checks: true, ..VerificationOptions::default() };
@@ -63,7 +70,7 @@ async fn example_catalog_passes_every_check_including_crash_checks() {
         report
             .checks()
             .iter()
-            .any(|check| check.name.contains("crash r2_0002_normalize_names at AfterBatch(1), then abort"))
+            .any(|check| check.name.contains("crash 0005_normalize_names at AfterBatch(1), then abort"))
     );
     assert!(report.checks().iter().any(|check| check.name.contains("upgrade R1p3 -> R3: same schema and data")));
 }
@@ -113,6 +120,69 @@ impl VerificationHooks for ItemHooks {
     }
 }
 
+/// Crash checks run while each release is built, on a copy of the database
+/// right before the migration. A migration after one that fails, or in a
+/// release whose parent failed, gets a warning instead.
+#[tokio::test]
+async fn crash_checks_after_a_migration_that_fails_are_skipped_with_a_warning() {
+    static MIGRATIONS: &[EmbeddedMigration] = &[
+        CREATE_ITEMS,
+        sql_migration("r1_lowercase_codes", LOWERCASE_CODES, &[]),
+        sql_migration("r1_broken", &[sql("up.pre.sql", "UPDATE no_such_table SET code = 'x';")], &[]),
+        sql_migration("r1_uppercase_codes", UPPERCASE_CODES, &[]),
+        sql_migration("r2_lowercase_codes", LOWERCASE_CODES, &[]),
+    ];
+    static RELEASE_TREE: &[ReleaseDefinition] = &[
+        ReleaseDefinition::released(
+            "R1",
+            None,
+            &["base_create_items", "r1_lowercase_codes", "r1_broken", "r1_uppercase_codes"],
+        ),
+        ReleaseDefinition::released("R2", Some("R1"), &["r2_lowercase_codes"]),
+        ReleaseDefinition::development("R2", &[]),
+    ];
+    const PHASED: ExecutionMode = ExecutionMode::Phased { resumable: true, abortable: false };
+    static DEFINITIONS: &[MigrationDefinition] = &[
+        MigrationDefinition { up: PHASED, ..MigrationDefinition::defaults("r1_lowercase_codes") },
+        MigrationDefinition { up: PHASED, ..MigrationDefinition::defaults("r1_uppercase_codes") },
+        MigrationDefinition { up: PHASED, ..MigrationDefinition::defaults("r2_lowercase_codes") },
+    ];
+    let catalog = MigrationCatalog::build(CatalogDefinition {
+        embedded: EmbeddedMigrations {
+            source: None,
+            migrations: MIGRATIONS,
+            releases: RELEASE_TREE,
+            satisfies: &[],
+            released_checksums: None,
+            squashed: &[],
+        },
+        migration_definitions: DEFINITIONS,
+    })
+    .unwrap();
+
+    let options = VerificationOptions { crash_checks: true, ..VerificationOptions::default() };
+    let report = verify(catalog, Arc::new(ItemHooks { item_is_sealed: false }), options).await;
+    let outcome = |name: &str| -> Vec<String> {
+        report
+            .checks()
+            .iter()
+            .filter(|check| check.name == name)
+            .map(|check| match &check.outcome {
+                CheckOutcome::Warning(message) | CheckOutcome::Failed(message) => message.clone(),
+                other => format!("{other:?}"),
+            })
+            .collect()
+    };
+    assert!(
+        report.checks().iter().any(|check| check.name.starts_with("crash r1_lowercase_codes at ")),
+        "the migration before the failing one is crash-checked: {report}"
+    );
+    assert!(failures_named(&report, "crash r1_lowercase_codes").is_empty(), "{report}");
+    assert_eq!(outcome("crash r1_uppercase_codes"), ["skipped because its release could not be built up to it"]);
+    assert_eq!(outcome("crash r2_lowercase_codes"), ["skipped because its release could not be built"]);
+    assert!(!report.checks().iter().any(|check| check.name.starts_with("crash r1_uppercase_codes at ")));
+}
+
 #[tokio::test]
 async fn detects_a_backport_that_does_not_commute_with_the_main_line() {
     static MIGRATIONS: &[EmbeddedMigration] = &[
@@ -132,10 +202,12 @@ async fn detects_a_backport_that_does_not_commute_with_the_main_line() {
         &[Satisfies { applied_migration: "r1p1_lowercase_codes", makes_unnecessary: "r2p1_lowercase_codes" }];
     let catalog = MigrationCatalog::build(CatalogDefinition {
         embedded: EmbeddedMigrations {
-            source_directory: "",
+            source: None,
             migrations: MIGRATIONS,
             releases: RELEASE_TREE,
             satisfies: LINKS,
+            released_checksums: None,
+            squashed: &[],
         },
         migration_definitions: &[],
     })
@@ -159,10 +231,12 @@ async fn detects_new_row_versions_in_a_sealed_table_that_were_not_declared() {
     ];
     let undeclared = MigrationCatalog::build(CatalogDefinition {
         embedded: EmbeddedMigrations {
-            source_directory: "",
+            source: None,
             migrations: MIGRATIONS,
             releases: RELEASE_TREE,
             satisfies: &[],
+            released_checksums: None,
+            squashed: &[],
         },
         migration_definitions: &[],
     })
@@ -179,10 +253,12 @@ async fn detects_new_row_versions_in_a_sealed_table_that_were_not_declared() {
     }];
     let declared = MigrationCatalog::build(CatalogDefinition {
         embedded: EmbeddedMigrations {
-            source_directory: "",
+            source: None,
             migrations: MIGRATIONS,
             releases: RELEASE_TREE,
             satisfies: &[],
+            released_checksums: None,
+            squashed: &[],
         },
         migration_definitions: DECLARED,
     })
@@ -211,10 +287,12 @@ async fn detects_a_down_step_that_does_not_restore_the_schema() {
     ];
     let catalog = MigrationCatalog::build(CatalogDefinition {
         embedded: EmbeddedMigrations {
-            source_directory: "",
+            source: None,
             migrations: MIGRATIONS,
             releases: RELEASE_TREE,
             satisfies: &[],
+            released_checksums: None,
+            squashed: &[],
         },
         migration_definitions: &[],
     })
@@ -242,10 +320,12 @@ async fn detects_transaction_control_in_a_migration_file() {
     ];
     let catalog = MigrationCatalog::build(CatalogDefinition {
         embedded: EmbeddedMigrations {
-            source_directory: "",
+            source: None,
             migrations: MIGRATIONS,
             releases: RELEASE_TREE,
             satisfies: &[],
+            released_checksums: None,
+            squashed: &[],
         },
         migration_definitions: &[],
     })
@@ -280,94 +360,118 @@ async fn verify_proposal(proposal: &SquashProposal, catalog: &Arc<MigrationCatal
     report
 }
 
-#[tokio::test]
-async fn accepted_squash_proposal_becomes_a_release_that_can_be_stamped() {
-    let example = sqlx_schema_example::catalog();
-    let copy = MigrationsCopy::new("verification_squash_accept");
-    let (mut proposal, draft) = SquashProposal::create(&example, copy.path(), "R4", "r4").unwrap();
+/// Propose, verify and accept a squash of the example's development
+/// migrations in `copy`, recorded as `record`; the catalog rebuilt from it.
+async fn accepted_squash(copy: &MigrationsCopy, record: RecordKind) -> Arc<MigrationCatalog> {
+    let example = sqlx_schema_example::catalog().unwrap();
+    let (mut proposal, draft) = SquashProposal::create(&example, copy.layout(), &SquashRequest { record }).unwrap();
     assert!(
         matches!(&draft.migrations[..], [DraftMigration::Merged { source_migrations, .. }] if source_migrations.len() == 2),
         "{:?}",
         draft.migrations
     );
-
     let report = verify_proposal(&proposal, &example).await;
     assert!(!report.has_failures(), "{report}");
     proposal.record_verification(&report).unwrap();
-    let proposal = SquashProposal::read(copy.path(), "R4").unwrap();
+    let proposal = SquashProposal::read(copy.layout()).unwrap();
     assert!(proposal.file().verification.as_ref().is_some_and(|verification| verification.passed));
 
     let verified = proposal.executable(&example).unwrap();
-    let accepted = proposal.accept(&example, &verified, &report).unwrap();
-    assert_eq!(accepted.added_migrations, ["r4_0001_squashed"]);
-    assert_eq!(accepted.removed_migrations, ["dev_0001_add_phone", "dev_0002_phone_index"]);
-    assert!(!copy.path().join("proposals").exists());
-    assert!(!copy.path().join("dev_0001_add_phone").exists());
-    let releases = copy.releases_text();
-    assert!(releases.contains("# A fix released on the R1 line after R2 shipped."), "comments are kept:\n{releases}");
-
+    let accepted = proposal.accept(&example, &VerifiedSquash { executable: verified, report }).unwrap();
+    assert_eq!(accepted.added_migrations, ["0010_squashed"]);
+    assert_eq!(accepted.removed_migrations, ["0010_add_phone", "0011_phone_index"]);
+    assert!(!copy.proposals_folder().exists());
+    assert!(!copy.development_folder().join("0010_add_phone").exists());
+    assert!(copy.development_folder().join("0010_squashed/up.pre.sql").is_file());
+    let settings = copy.settings_text();
+    assert!(settings.contains("# A fix released on the R1 line after R2 shipped."), "comments are kept:\n{settings}");
     // The catalog the application has once it is rebuilt from the new files.
-    let after_cut = Arc::new(copy.catalog());
-    let release_4 = after_cut.find_release("R4").expect("R4 was cut");
-    let tree = after_cut.tree();
-    assert_eq!(tree.release(release_4).parent.map(|parent| parent.as_str()), Some("R3"));
-    assert_eq!(tree.main_head(), release_4);
-    assert!(tree.release(tree.development()).migrations.is_empty());
+    Arc::new(copy.catalog())
+}
 
-    // A developer database that ran the development migrations, and one that never did.
+#[tokio::test]
+async fn a_database_that_ran_the_squashed_migrations_is_recognised() {
+    let copy = MigrationsCopy::new("verification_squash_accept");
+    // A lab database that ran the development migrations, and one at R3.
     let server = TestServer::start().await;
-    let developer_database = server.create_database("verification_stamp_development").await;
-    developer_database.runner().upgrade(Some("development")).await.unwrap();
-    let release_3_database = server.create_database("verification_stamp_release_3").await;
-    release_3_database.runner().upgrade(Some("R3")).await.unwrap();
+    let lab = server.create_database("verification_squash_lab").await;
+    lab.runner().upgrade().await.unwrap();
+    let release_3 = server.create_database("verification_squash_release_3").await;
+    release_3.runner().upgrade_to("R3").await.unwrap();
 
-    let runner_after_cut =
-        |database: &TestDatabase| Runner::builder(after_cut.clone(), database.connect_options()).build().unwrap();
-    // The new catalog does not know the development migrations.
-    let developer_runner = runner_after_cut(&developer_database);
-    assert!(matches!(developer_runner.status().await.unwrap().release, ReleaseMatch::HasUnknownMigrations(_)));
+    let after = accepted_squash(&copy, RecordKind::HashAndIds).await;
+    let development = after.tree().development();
+    let runner = |database: &TestDatabase| Runner::builder(after.clone(), database.connect_options()).build().unwrap();
 
-    let verifier = start_verifier(after_cut.clone(), &server).await;
-    verifier.stamp(&developer_runner, "R4").await.unwrap();
-    let refused = verifier.stamp(&runner_after_cut(&release_3_database), "R4").await;
+    let status = runner(&lab).status().await.unwrap();
+    assert_eq!(status.release, ReleaseMatch::Exactly(development), "{status}");
+    assert_eq!(status.recognised_squashes[0].migration.as_str(), "0010_squashed");
+    assert!(status.to_string().contains("squashed:  0010_squashed stands for 0010_add_phone, 0011_phone_index"));
+    // Nothing to run; the next change records the squash in the state tables.
+    assert!(runner(&lab).upgrade().await.unwrap().migrations.is_empty());
+    assert_eq!(lab.count("SELECT count(*) FROM migration_state WHERE migration_id = '0010_add_phone'").await, 0);
+    assert_eq!(lab.count("SELECT count(*) FROM migration_state WHERE migration_id = '0010_squashed'").await, 1);
+    assert!(runner(&lab).status().await.unwrap().recognised_squashes.is_empty());
+
+    // The R3 database runs the squashed migration.
+    let upgraded = runner(&release_3).upgrade().await.unwrap();
+    assert_eq!(upgraded.migrations, [sqlx_schema::MigrationId::new("0010_squashed")]);
+}
+
+#[tokio::test]
+async fn without_a_record_a_database_that_ran_the_replaced_migrations_is_stamped() {
+    let copy = MigrationsCopy::new("verification_squash_stamp");
+    let server = TestServer::start().await;
+    let lab = server.create_database("verification_stamp_development").await;
+    lab.runner().upgrade().await.unwrap();
+    let release_3 = server.create_database("verification_stamp_release_3").await;
+    release_3.runner().upgrade_to("R3").await.unwrap();
+
+    let after = accepted_squash(&copy, RecordKind::None).await;
+    assert!(!copy.settings_text().contains("[squashed]"), "nothing recorded");
+    let runner = |database: &TestDatabase| Runner::builder(after.clone(), database.connect_options()).build().unwrap();
+    let lab_runner = runner(&lab);
+    assert!(matches!(lab_runner.status().await.unwrap().release, ReleaseMatch::HasUnknownMigrations(_)));
+
+    let verifier = start_verifier(after.clone(), &server).await;
+    verifier.stamp(&lab_runner, "development").await.unwrap();
+    let refused = verifier.stamp(&runner(&release_3), "development").await;
+    let unknown = verifier.stamp(&lab_runner, "R9").await;
     verifier.shutdown().await.unwrap();
-
-    assert_eq!(developer_runner.status().await.unwrap().release, ReleaseMatch::Exactly(release_4));
+    assert!(matches!(unknown, Err(Error::Plan(sqlx_schema::PlanError::UnknownRelease(_)))), "{unknown:?}");
+    assert_eq!(lab_runner.status().await.unwrap().release, ReleaseMatch::Exactly(after.tree().development()));
     assert!(
-        matches!(refused, Err(Error::NotAllowed(ref message)) if message.contains("schema differs")),
+        matches!(refused, Err(Error::SchemaDiffers { ref comparison, .. }) if !comparison.is_identical()),
         "{refused:?}"
     );
-    // The R3 database upgrades normally with the new catalog.
-    let upgraded = runner_after_cut(&release_3_database).upgrade(None).await.unwrap();
-    assert_eq!(upgraded.migrations.len(), 1);
 }
 
 #[tokio::test]
 async fn edited_squash_proposal_that_changes_the_schema_is_not_accepted() {
-    let example = sqlx_schema_example::catalog();
+    let example = sqlx_schema_example::catalog().unwrap();
     let copy = MigrationsCopy::new("verification_squash_edited");
-    let (proposal, _) = SquashProposal::create(&example, copy.path(), "R4", "r4").unwrap();
-    let releases_before = copy.releases_text();
+    let (proposal, _) = SquashProposal::create(&example, copy.layout(), &request_r4()).unwrap();
+    let settings_before = copy.settings_text();
 
     // The developer "simplifies" the merged SQL and loses the index.
-    let up = proposal.directory().join("r4_0001_squashed").join("up.pre.sql");
+    let up = proposal.directory().join("0010_squashed").join("up.pre.sql");
     let edited = fs::read_to_string(&up).unwrap().replace("CREATE INDEX person_phone_index ON person (phone);", "");
     fs::write(&up, edited).unwrap();
 
-    let mut proposal = SquashProposal::read(copy.path(), "R4").unwrap();
+    let mut proposal = SquashProposal::read(copy.layout()).unwrap();
     let report = verify_proposal(&proposal, &example).await;
     let failures = failures_named(&report, "squash draft gives the same schema");
     assert_eq!(failures.len(), 1, "{report}");
     assert!(failures[0].contains("person_phone_index"), "{}", failures[0]);
     proposal.record_verification(&report).unwrap();
 
-    let proposal = SquashProposal::read(copy.path(), "R4").unwrap();
+    let proposal = SquashProposal::read(copy.layout()).unwrap();
     let verified = proposal.executable(&example).unwrap();
-    let refused = proposal.accept(&example, &verified, &report);
+    let refused = proposal.accept(&example, &VerifiedSquash { executable: verified.clone(), report: report.clone() });
     assert!(matches!(refused, Err(Error::NotAllowed(ref message)) if message.contains("failed verification")));
-    assert_eq!(copy.releases_text(), releases_before, "nothing changed");
-    assert!(copy.path().join("dev_0001_add_phone").exists());
-    let recorded = SquashProposal::read(copy.path(), "R4").unwrap().file().verification.clone().unwrap();
+    assert_eq!(copy.settings_text(), settings_before, "nothing changed");
+    assert!(copy.development_folder().join("0010_add_phone").exists());
+    let recorded = SquashProposal::read(copy.layout()).unwrap().file().verification.clone().unwrap();
     // The down file now drops an index the edited up never created, so the revert check fails too.
     assert!(!recorded.passed, "{recorded:?}");
     assert!(recorded.failures[0].contains("schema differs: index public.person_phone_index"), "{recorded:?}");
@@ -376,92 +480,101 @@ async fn edited_squash_proposal_that_changes_the_schema_is_not_accepted() {
 
 #[test]
 fn failed_squash_accept_changes_nothing() {
-    let example = sqlx_schema_example::catalog();
+    let example = sqlx_schema_example::catalog().unwrap();
     let copy = MigrationsCopy::new("verification_squash_rollback");
-    let (proposal, _) = SquashProposal::create(&example, copy.path(), "R4", "r4").unwrap();
+    let (proposal, _) = SquashProposal::create(&example, copy.layout(), &request_r4()).unwrap();
     let verified = proposal.executable(&example).unwrap();
-    let releases_before = copy.releases_text();
+    let settings_before = copy.settings_text();
     // A file where accept wants to move the merged-away migrations makes it
     // fail after the merged migration was already moved into place.
     fs::write(proposal.directory().join(".replaced"), "in the way").unwrap();
 
-    let attempt = SquashProposal::read(copy.path(), "R4").unwrap();
-    let error = attempt.accept(&example, &verified, &VerificationReport::default()).unwrap_err().to_string();
+    let attempt = SquashProposal::read(copy.layout()).unwrap();
+    let error = attempt
+        .accept(&example, &VerifiedSquash { executable: verified.clone(), report: VerificationReport::default() })
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("failed") && error.ends_with("nothing was changed"), "{error}");
-    assert_eq!(copy.releases_text(), releases_before);
-    assert!(!copy.path().join("r4_0001_squashed").exists());
-    assert!(proposal.directory().join("r4_0001_squashed/up.pre.sql").exists());
-    assert!(copy.path().join("dev_0001_add_phone").exists() && copy.path().join("dev_0002_phone_index").exists());
+    assert_eq!(copy.settings_text(), settings_before);
+    assert!(!copy.development_folder().join("0010_squashed").exists());
+    assert!(proposal.directory().join("0010_squashed/up.pre.sql").exists());
+    assert!(
+        copy.development_folder().join("0010_add_phone").exists()
+            && copy.development_folder().join("0011_phone_index").exists()
+    );
 
     // With the obstacle gone, the same proposal is accepted.
     fs::remove_file(proposal.directory().join(".replaced")).unwrap();
-    let retry = SquashProposal::read(copy.path(), "R4").unwrap();
-    let accepted = retry.accept(&example, &verified, &VerificationReport::default()).unwrap();
+    let retry = SquashProposal::read(copy.layout()).unwrap();
+    let accepted = retry
+        .accept(&example, &VerifiedSquash { executable: verified.clone(), report: VerificationReport::default() })
+        .unwrap();
     assert_eq!(accepted.leftover, None);
-    assert!(copy.path().join("r4_0001_squashed").exists() && !copy.path().join("dev_0001_add_phone").exists());
+    assert!(
+        copy.development_folder().join("0010_squashed").exists()
+            && !copy.development_folder().join("0010_add_phone").exists()
+    );
 }
 
 #[test]
 fn squash_refuses_a_migrations_directory_that_differs_from_the_build() {
-    let example = sqlx_schema_example::catalog();
+    let example = sqlx_schema_example::catalog().unwrap();
     let copy = MigrationsCopy::new("verification_squash_source");
     // A development migration pulled in but not built yet.
-    fs::create_dir(copy.path().join("dev_0003_add_fax")).unwrap();
-    fs::write(copy.path().join("dev_0003_add_fax/up.pre.sql"), "ALTER TABLE person ADD COLUMN fax text;\n").unwrap();
-    let releases =
-        copy.releases_text().replace("\"dev_0002_phone_index\"]", "\"dev_0002_phone_index\", \"dev_0003_add_fax\"]");
-    fs::write(copy.path().join("releases.toml"), releases).unwrap();
+    let fax = copy.development_folder().join("0012_add_fax");
+    fs::create_dir(&fax).unwrap();
+    fs::write(fax.join("up.pre.sql"), "ALTER TABLE person ADD COLUMN fax text;\n").unwrap();
 
-    let error = SquashProposal::create(&example, copy.path(), "R4", "r4").unwrap_err().to_string();
-    assert!(error.contains("differ from this build ([development] differs); rebuild and run again"), "{error}");
-    assert!(!copy.path().join("proposals").exists());
+    let error = SquashProposal::create(&example, copy.layout(), &request_r4()).unwrap_err().to_string();
+    assert!(
+        error.contains("differ from this build (the development migrations differ); rebuild and run again"),
+        "{error}"
+    );
+    assert!(!copy.proposals_folder().exists());
 }
 
 #[test]
 fn squash_proposal_is_refused_once_development_changed() {
-    let example = sqlx_schema_example::catalog();
+    let example = sqlx_schema_example::catalog().unwrap();
     let copy = MigrationsCopy::new("verification_squash_stale");
-    let (proposal, _) = SquashProposal::create(&example, copy.path(), "R4", "r4").unwrap();
+    let (proposal, _) = SquashProposal::create(&example, copy.layout(), &request_r4()).unwrap();
 
     // Someone edits a development migration after the proposal was made.
-    let edited = copy.path().join("dev_0002_phone_index").join("up.pre.sql");
+    let edited = copy.development_folder().join("0011_phone_index").join("up.pre.sql");
     fs::write(&edited, "CREATE INDEX person_phone_index ON person (phone, rid);\n").unwrap();
     let refused = proposal.executable(&copy.catalog());
     assert!(
-        matches!(refused, Err(Error::NotAllowed(ref message)) if message.contains("out of date") && message.contains("dev_0002_phone_index")),
+        matches!(refused, Err(Error::NotAllowed(ref message)) if message.contains("out of date") && message.contains("0011_phone_index")),
         "{refused:?}"
     );
 }
 
 #[test]
 fn squash_proposal_directory_must_match_its_file() {
-    let example = sqlx_schema_example::catalog();
+    let example = sqlx_schema_example::catalog().unwrap();
     let copy = MigrationsCopy::new("verification_squash_layout");
-    let (proposal, _) = SquashProposal::create(&example, copy.path(), "R4", "r4").unwrap();
+    let (proposal, _) = SquashProposal::create(&example, copy.layout(), &request_r4()).unwrap();
     let directory = proposal.directory();
-    fs::create_dir(directory.join("r4_0002_extra")).unwrap();
-    fs::write(directory.join("r4_0002_extra").join("up.pre.sql"), "SELECT 1;\n").unwrap();
-    fs::write(directory.join("r4_0001_squashed").join("up.abort.sql"), "SELECT 1;\n").unwrap();
-    fs::rename(
-        directory.join("r4_0001_squashed").join("down.pre.sql"),
-        directory.join("r4_0001_squashed").join("down.sql"),
-    )
-    .unwrap();
+    fs::create_dir(directory.join("0011_extra")).unwrap();
+    fs::write(directory.join("0011_extra").join("up.pre.sql"), "SELECT 1;\n").unwrap();
+    fs::write(directory.join("0010_squashed").join("up.abort.sql"), "SELECT 1;\n").unwrap();
+    fs::rename(directory.join("0010_squashed").join("down.pre.sql"), directory.join("0010_squashed").join("down.sql"))
+        .unwrap();
 
     let refused = proposal.executable(&example).unwrap_err().to_string();
-    assert!(refused.contains("`r4_0002_extra` is not a merged migration listed in proposal.toml"), "{refused}");
+    assert!(refused.contains("`0011_extra` is not a merged migration listed in squash.toml"), "{refused}");
     // The file layout is checked before the files are read.
-    fs::remove_dir_all(directory.join("r4_0002_extra")).unwrap();
+    fs::remove_dir_all(directory.join("0011_extra")).unwrap();
     let refused = proposal.executable(&example).unwrap_err().to_string();
     assert!(refused.contains("invalid migration file name `down.sql`"), "{refused}");
-    fs::remove_file(directory.join("r4_0001_squashed").join("down.sql")).unwrap();
+    fs::remove_file(directory.join("0010_squashed").join("down.sql")).unwrap();
     let refused = proposal.executable(&example).unwrap_err().to_string();
     assert!(refused.contains("has up.abort.sql, but merged migrations are not abortable"), "{refused}");
 
-    SquashProposal::reject(copy.path(), "R4").unwrap();
-    assert!(!copy.path().join("proposals").exists());
-    let missing = SquashProposal::reject(copy.path(), "R4").unwrap_err().to_string();
-    assert!(missing.starts_with("no squash proposal for R4"), "{missing}");
+    SquashProposal::reject(copy.layout()).unwrap();
+    assert!(!copy.proposals_folder().exists());
+    let missing = SquashProposal::reject(copy.layout()).unwrap_err().to_string();
+    assert!(missing.starts_with("no squash proposal"), "{missing}");
 }
 
 /// Scratch databases left by a killed run (a UUIDv7 older than a day in the
@@ -592,19 +705,22 @@ async fn xmin_capture_reads_sealed_table_names_like_sql() {
 
 #[test]
 fn squash_accept_refuses_files_edited_after_verification() {
-    let example = sqlx_schema_example::catalog();
+    let example = sqlx_schema_example::catalog().unwrap();
     let copy = MigrationsCopy::new("verification_squash_edited_while_verified");
-    let (proposal, _) = SquashProposal::create(&example, copy.path(), "R4", "r4").unwrap();
+    let (proposal, _) = SquashProposal::create(&example, copy.layout(), &request_r4()).unwrap();
     let verified = proposal.executable(&example).unwrap();
-    let releases_before = copy.releases_text();
+    let settings_before = copy.settings_text();
     // Edited (by hand or an editor's autosave) while verification ran.
-    fs::write(proposal.directory().join("r4_0001_squashed/up.pre.sql"), "ALTER TABLE person ADD COLUMN phone text;\n")
+    fs::write(proposal.directory().join("0010_squashed/up.pre.sql"), "ALTER TABLE person ADD COLUMN phone text;\n")
         .unwrap();
 
-    let error = proposal.accept(&example, &verified, &VerificationReport::default()).unwrap_err().to_string();
-    assert!(error.contains("changed while it was verified (r4_0001_squashed)"), "{error}");
-    assert_eq!(copy.releases_text(), releases_before, "nothing changed");
-    assert!(copy.path().join("dev_0001_add_phone").exists());
+    let error = proposal
+        .accept(&example, &VerifiedSquash { executable: verified.clone(), report: VerificationReport::default() })
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("changed while it was verified (0010_squashed)"), "{error}");
+    assert_eq!(copy.settings_text(), settings_before, "nothing changed");
+    assert!(copy.development_folder().join("0010_add_phone").exists());
 }
 
 #[test]
@@ -612,23 +728,22 @@ fn squash_proposal_is_out_of_date_when_a_source_gets_a_satisfies_link() {
     use sqlx_schema::dependencies::DependencyGraph;
     use sqlx_schema::selection::{SelectionProposal, SelectionRequest};
 
-    let example = sqlx_schema_example::catalog();
+    let example = sqlx_schema_example::catalog().unwrap();
     let copy = MigrationsCopy::new("verification_squash_after_backport");
-    SquashProposal::create(&example, copy.path(), "R4", "r4").unwrap();
+    SquashProposal::create(&example, copy.layout(), &request_r4()).unwrap();
 
-    // Meanwhile dev_0001 is backported to the R1 line, which links it with satisfies.
+    // Meanwhile 0010 is backported to the R1 line, which links it with satisfies.
     let catalog = copy.catalog();
     let graph = DependencyGraph::for_catalog(&catalog);
     let request = SelectionRequest {
         release_name: "R1p4".to_owned(),
         parent: "R1p3".to_owned(),
-        migrations: vec!["dev_0001_add_phone".to_owned()],
-        copy_prefix: Some("r1p4".to_owned()),
+        migrations: vec!["0010_add_phone".to_owned()],
     };
-    let (backport, _) = SelectionProposal::create(&catalog, &graph, copy.path(), &request).unwrap();
+    let (backport, _) = SelectionProposal::create(&catalog, &graph, copy.layout(), &request).unwrap();
     backport.accept(&catalog, &graph, None).unwrap();
 
     let rebuilt = copy.catalog();
-    let error = SquashProposal::read(copy.path(), "R4").unwrap().executable(&rebuilt).unwrap_err().to_string();
-    assert!(error.contains("out of date") && error.contains("dev_0001_add_phone can no longer be merged"), "{error}");
+    let error = SquashProposal::read(copy.layout()).unwrap().executable(&rebuilt).unwrap_err().to_string();
+    assert!(error.contains("out of date") && error.contains("0010_add_phone can no longer be merged"), "{error}");
 }

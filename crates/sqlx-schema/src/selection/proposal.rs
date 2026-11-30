@@ -5,24 +5,28 @@
 //! why each was pulled in, warnings, and an optional verification result)
 //! and, for a backport, one directory per copy, which the reviewer may edit.
 //! `accept` plans the release again from the stored request and refuses when
-//! the result differs (the catalog changed since), then copies the backport
-//! migrations into place and updates `releases.toml`.
+//! the result differs (the catalog changed since), then moves the release's
+//! migrations into `rel/<release>/` (development migrations for a main-line
+//! patch, the copies for a backport) and records the release in the settings
+//! file.
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use sqlx_schema_layout::toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, value};
 use sqlx_schema_layout::{
-    DevelopmentEntry, MIGRATION_FILE, MigrationManifest, NewRelease, PROPOSALS_DIRECTORY, RELEASES_FILE, ReleaseEntry,
-    ReleasesFile, SatisfiesEntry, scan_migration_directory_at,
+    ChecksumEntry, CopyEntry, DeclaredDependency, LoadedMigration, MigrationDependencies, MigrationsLayout, NewRelease,
+    Problems, ReleaseSettings, SatisfiesEntry, Settings, scan_migration_directory_at,
 };
 
 use super::{SelectionKind, SelectionPlan, SelectionRequest};
 use crate::catalog::{CatalogDefinition, EmbeddedMigrations, MigrationCatalog};
 use crate::dependencies::DependencyGraph;
-use crate::error::Error;
+use crate::error::{Error, FileContext};
 use crate::file_changes::FileChanges;
 use crate::migration::{EmbeddedMigration, MigrationDefinition, MigrationId};
+use crate::proposal_file::{ProposalKind, ProposalLocation, ProposalReader, write_files};
 use crate::release::{ReleaseDefinition, Satisfies};
 use crate::staging::StagedDirectory;
 use crate::verify::VerificationReport;
@@ -71,10 +75,6 @@ pub struct SelectionFile {
     pub verification: Option<SelectionVerification>,
 }
 
-fn checksum_hex(catalog: &MigrationCatalog, id: MigrationId) -> String {
-    catalog.migration(id).checksum.as_bytes().iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
 impl SelectionFile {
     fn from_plan(plan: &SelectionPlan, request: &SelectionRequest, catalog: &MigrationCatalog) -> Self {
         SelectionFile {
@@ -86,7 +86,7 @@ impl SelectionFile {
                 .map(|planned| ProposedSelectionMigration {
                     id: planned.id.clone(),
                     original: planned.original.as_str().to_owned(),
-                    checksum: checksum_hex(catalog, planned.original),
+                    checksum: catalog.migration(planned.original).checksum.to_hex(),
                     selected: planned.selected,
                     needed_by: planned
                         .needed_by
@@ -112,9 +112,6 @@ impl SelectionFile {
             SelectionKind::Backport => "backport",
         });
         document["selected"] = strings(&self.request.migrations);
-        if let Some(prefix) = &self.request.copy_prefix {
-            document["copy_prefix"] = value(prefix.as_str());
-        }
         if self.kind == SelectionKind::MainLine {
             document["remaining_development"] = strings(&self.remaining_development);
         }
@@ -144,76 +141,67 @@ impl SelectionFile {
     }
 
     /// Parse the file's text.
-    pub fn parse(text: &str) -> Result<Self, Error> {
-        let invalid = |problem: String| Error::refused(format!("{SELECTION_FILE} is invalid: {problem}"));
-        let document = text.parse::<DocumentMut>().map_err(|error| invalid(error.to_string()))?;
-        let string = |item: Option<&Item>, key: &str| {
-            item.and_then(Item::as_str).map(str::to_owned).ok_or_else(|| invalid(format!("`{key}` must be a string")))
-        };
-        let strings = |item: Option<&Item>, key: &str| -> Result<Vec<String>, Error> {
-            let array = item.and_then(Item::as_array).ok_or_else(|| invalid(format!("`{key}` must be an array")))?;
-            array
-                .iter()
-                .map(|element| {
-                    element.as_str().map(str::to_owned).ok_or_else(|| invalid(format!("`{key}` holds strings")))
-                })
-                .collect()
-        };
-        let kind = match string(document.get("kind"), "kind")?.as_str() {
+    pub fn parse(text: &str) -> Result<Self, Problems> {
+        let document = text.parse::<DocumentMut>().map_err(|error| Problems::one(error.to_string()))?;
+        let root = document.as_table();
+        let place = "the file";
+        let mut reader = ProposalReader::default();
+        let kind = match reader.string(root, "kind", place).as_str() {
             "main-line" => SelectionKind::MainLine,
             "backport" => SelectionKind::Backport,
-            other => return Err(invalid(format!("unknown kind `{other}`"))),
+            "" => SelectionKind::MainLine, // already a problem
+            other => {
+                reader.problems.push(format!("{place}: unknown kind `{other}`"));
+                SelectionKind::MainLine
+            }
         };
         let request = SelectionRequest {
-            release_name: string(document.get("release"), "release")?,
-            parent: string(document.get("parent"), "parent")?,
-            migrations: strings(document.get("selected"), "selected")?,
-            copy_prefix: document.get("copy_prefix").map(|item| string(Some(item), "copy_prefix")).transpose()?,
+            release_name: reader.string(root, "release", place),
+            parent: reader.string(root, "parent", place),
+            migrations: reader.strings_at(root, "selected", place),
         };
-        let mut migrations = Vec::new();
-        let tables = document
-            .get("migration")
-            .and_then(Item::as_array_of_tables)
-            .ok_or_else(|| invalid("[[migration]] tables are missing".to_owned()))?;
-        for table in tables.iter() {
-            migrations.push(ProposedSelectionMigration {
-                id: string(table.get("id"), "id")?,
-                original: string(table.get("original"), "original")?,
-                checksum: string(table.get("checksum"), "checksum")?,
-                selected: table.get("selected").and_then(Item::as_bool).unwrap_or(false),
-                needed_by: strings(table.get("needed_by"), "needed_by")?,
-            });
+        if document.get("migration").is_none() {
+            reader.problems.push("[[migration]] tables are missing");
         }
-        let verification = match document.get("verification").and_then(Item::as_table) {
-            None => None,
-            Some(table) => Some(SelectionVerification {
-                passed: table.get("passed").and_then(Item::as_bool).unwrap_or(false),
-                failures: strings(table.get("failures"), "failures")?,
-            }),
+        let migrations = reader
+            .tables(&document, "migration")
+            .iter()
+            .enumerate()
+            .map(|(index, table)| {
+                let place = format!("migration {}", index + 1);
+                ProposedSelectionMigration {
+                    id: reader.string(table, "id", &place),
+                    original: reader.string(table, "original", &place),
+                    checksum: reader.string(table, "checksum", &place),
+                    selected: table.get("selected").and_then(Item::as_bool).unwrap_or(false),
+                    needed_by: reader.strings_at(table, "needed_by", &place),
+                }
+            })
+            .collect();
+        let verification = document.get("verification").and_then(Item::as_table).map(|table| SelectionVerification {
+            passed: table.get("passed").and_then(Item::as_bool).unwrap_or(false),
+            failures: reader.strings_at(table, "failures", "verification"),
+        });
+        let remaining_development = match kind {
+            SelectionKind::MainLine => reader.strings_at(root, "remaining_development", place),
+            SelectionKind::Backport => Vec::new(),
         };
-        Ok(SelectionFile {
-            request,
-            kind,
-            migrations,
-            remaining_development: match kind {
-                SelectionKind::MainLine => strings(document.get("remaining_development"), "remaining_development")?,
-                SelectionKind::Backport => Vec::new(),
-            },
-            warnings: strings(document.get("warnings"), "warnings")?,
-            verification,
-        })
+        let warnings = reader.strings_at(root, "warnings", place);
+        let file = SelectionFile { request, kind, migrations, remaining_development, warnings, verification };
+        reader.problems.into_result(file, |problems| problems)
     }
 }
 
 /// A selection proposal on disk.
 #[derive(Debug)]
 pub struct SelectionProposal {
-    migrations_directory: PathBuf,
+    layout: MigrationsLayout,
     file: SelectionFile,
 }
 
 /// What `accept` changed.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct AcceptedSelection {
     /// The new release.
     pub release_name: String,
@@ -232,7 +220,7 @@ impl SelectionProposal {
     pub fn create(
         catalog: &MigrationCatalog,
         graph: &DependencyGraph,
-        migrations_directory: &Path,
+        layout: &MigrationsLayout,
         request: &SelectionRequest,
     ) -> Result<(SelectionProposal, SelectionPlan), Error> {
         let plan = SelectionPlan::plan(catalog, graph, request)?;
@@ -240,20 +228,15 @@ impl SelectionProposal {
         // files on disk: both must be what this build embeds.
         crate::source_check::ensure_source_matches(
             catalog,
-            migrations_directory,
+            layout,
             plan.migrations.iter().map(|planned| planned.original),
         )?;
-        let directory = proposal_directory(migrations_directory, &request.release_name);
+        let directory = ProposalLocation::new(layout, &request.release_name, ProposalKind::Release)?.directory();
         if directory.exists() {
             return Err(Error::refused(format!(
                 "{} already exists; accept or reject that proposal first",
                 directory.display()
             )));
-        }
-        for planned in &plan.migrations {
-            if plan.kind == SelectionKind::Backport && migrations_directory.join(&planned.id).exists() {
-                return Err(Error::refused(format!("migration directory {} already exists", planned.id)));
-            }
         }
         // Built under a temporary name: a failure halfway leaves nothing.
         let staged = StagedDirectory::new(&directory)?;
@@ -263,37 +246,23 @@ impl SelectionProposal {
             }
         }
         let file = SelectionFile::from_plan(&plan, request, catalog);
-        fs::write(staged.path().join(SELECTION_FILE), file.to_toml())?;
+        staged.write(SELECTION_FILE, &file.to_toml())?;
         staged.finish()?;
-        Ok((SelectionProposal { migrations_directory: migrations_directory.to_owned(), file }, plan))
+        Ok((SelectionProposal { layout: layout.clone(), file }, plan))
     }
 
     /// Read the proposal for `release_name`.
-    pub fn read(migrations_directory: &Path, release_name: &str) -> Result<SelectionProposal, Error> {
-        crate::squash::check_release_name(release_name)?;
-        let path = proposal_directory(migrations_directory, release_name).join(SELECTION_FILE);
-        let text = fs::read_to_string(&path).map_err(|error| {
-            Error::refused(format!("no release proposal for {release_name}: cannot read {}: {error}", path.display()))
-        })?;
-        let file = SelectionFile::parse(&text)?;
-        // On a case-insensitive filesystem `r3p1` finds R3p1's directory.
-        if file.request.release_name != release_name {
-            return Err(Error::refused(format!(
-                "{} is for release {}, not {release_name}",
-                path.display(),
-                file.request.release_name
-            )));
-        }
-        Ok(SelectionProposal { migrations_directory: migrations_directory.to_owned(), file })
+    pub fn read(layout: &MigrationsLayout, release_name: &str) -> Result<SelectionProposal, Error> {
+        let location = ProposalLocation::new(layout, release_name, ProposalKind::Release)?;
+        let file = SelectionFile::parse(&location.read()?).map_err(|problems| location.invalid(problems))?;
+        location.check_recorded_release(&file.request.release_name)?;
+        Ok(SelectionProposal { layout: layout.clone(), file })
     }
 
     /// Delete the proposal for `release_name` (only a directory that holds a
     /// `selection.toml`).
-    pub fn reject(migrations_directory: &Path, release_name: &str) -> Result<(), Error> {
-        let proposal = Self::read(migrations_directory, release_name)?;
-        fs::remove_dir_all(proposal.directory())?;
-        let _ = fs::remove_dir(migrations_directory.join(PROPOSALS_DIRECTORY));
-        Ok(())
+    pub fn reject(layout: &MigrationsLayout, release_name: &str) -> Result<(), Error> {
+        Self::read(layout, release_name)?.location().delete()
     }
 
     /// The plan as recorded.
@@ -303,11 +272,15 @@ impl SelectionProposal {
 
     /// `<migrations>/proposals/<release>`.
     pub fn directory(&self) -> PathBuf {
-        proposal_directory(&self.migrations_directory, &self.file.request.release_name)
+        self.location().directory()
+    }
+
+    fn location(&self) -> ProposalLocation {
+        ProposalLocation::validated(&self.layout, &self.file.request.release_name, ProposalKind::Release)
     }
 
     fn write_file(&self) -> Result<(), Error> {
-        Ok(fs::write(self.directory().join(SELECTION_FILE), self.file.to_toml())?)
+        self.location().write(&self.file.to_toml())
     }
 
     /// Plan the stored request again and refuse when the result differs from
@@ -319,7 +292,19 @@ impl SelectionProposal {
                 self.file.request.release_name
             ))
         };
-        let plan = SelectionPlan::plan(catalog, graph, &self.file.request).map_err(|error| stale(error.to_string()))?;
+        let mut plan =
+            SelectionPlan::plan(catalog, graph, &self.file.request).map_err(|error| stale(error.to_string()))?;
+        // A backport's copies got their ids when proposed (by the time, for
+        // timestamp ids): keep those, after checking them.
+        if plan.kind == SelectionKind::Backport && plan.migrations.len() == self.file.migrations.len() {
+            for (planned, proposed) in plan.migrations.iter_mut().zip(&self.file.migrations) {
+                self.layout.naming.order_key(&proposed.id).map_err(stale)?;
+                if catalog.find_migration(&proposed.id).is_some() {
+                    return Err(stale(format!("migration {} exists now", proposed.id)));
+                }
+                planned.id.clone_from(&proposed.id);
+            }
+        }
         let current = SelectionFile::from_plan(&plan, &self.file.request, catalog);
         let pairs = |file: &SelectionFile| -> Vec<(String, String)> {
             file.migrations.iter().map(|migration| (migration.id.clone(), migration.original.clone())).collect()
@@ -338,61 +323,86 @@ impl SelectionProposal {
         Ok(plan)
     }
 
-    /// The release text and the backport copies, as accepting would write them.
+    /// The new settings file and the backport copies, as accepting would
+    /// write them.
     fn outcome(&self, catalog: &MigrationCatalog, graph: &DependencyGraph) -> Result<Outcome, Error> {
         let plan = self.check_current(catalog, graph)?;
-        // The plan comes from this build; releases.toml is rewritten on disk.
-        // A build older than the files would drop what it does not know.
+        // The plan comes from this build; the settings file is rewritten on
+        // disk. A build older than the files would drop what it does not know.
         crate::source_check::ensure_source_matches(
             catalog,
-            &self.migrations_directory,
+            &self.layout,
             plan.migrations.iter().map(|planned| planned.original).chain(plan.remaining_development.iter().copied()),
         )?;
-        let releases_path = self.migrations_directory.join(RELEASES_FILE);
-        let releases_text = fs::read_to_string(&releases_path)?;
-        let release = ReleaseEntry {
-            name: plan.release_name.clone(),
-            parent: Some(plan.parent.as_str().to_owned()),
-            migrations: plan.migrations.iter().map(|planned| planned.id.clone()).collect(),
-        };
-        let (development, satisfies) = match plan.kind {
-            SelectionKind::MainLine => (
-                Some(DevelopmentEntry {
-                    parent: plan.release_name.clone(),
-                    migrations: plan.remaining_development.iter().map(|id| id.as_str().to_owned()).collect(),
-                }),
-                Vec::new(),
-            ),
-            SelectionKind::Backport => (
-                None,
-                plan.migrations
-                    .iter()
-                    .map(|planned| SatisfiesEntry {
-                        applied_migration: planned.id.clone(),
-                        makes_unnecessary: planned.original.as_str().to_owned(),
-                    })
-                    .collect(),
-            ),
-        };
-        let new_releases_text = NewRelease { release, development, satisfies }
-            .add_to(&releases_text)
-            .map_err(|error| Error::refused(error.to_string()))?;
+        let settings_path = self.layout.settings_path();
+        let settings_text = fs::read_to_string(&settings_path).at(&settings_path)?;
         let mut copies = Vec::new();
-        if plan.kind == SelectionKind::Backport {
-            for planned in &plan.migrations {
-                let path = self.directory().join(&planned.id);
-                let scanned = scan_migration_directory_at(&path)
-                    .map_err(|error| Error::refused(format!("copy {}: {}", planned.id, error.problems.join("; "))))?;
-                if scanned.up.pre.is_empty()
-                    && scanned.up.post.is_empty()
-                    && !catalog.migration(planned.original).has_code()
-                {
-                    return Err(Error::refused(format!("copy {} has no up files", planned.id)));
+        let mut checksums = Vec::new();
+        for planned in &plan.migrations {
+            let original = catalog.migration(planned.original);
+            let checksum = match plan.kind {
+                SelectionKind::MainLine => original.checksum,
+                SelectionKind::Backport => {
+                    let path = self.directory().join(&planned.id);
+                    let scanned = scan_migration_directory_at(&path).map_err(|error| {
+                        Error::refused(format!("copy {}: {}", planned.id, error.problems.join("; ")))
+                    })?;
+                    if scanned.up.pre.is_empty() && scanned.up.post.is_empty() && !original.has_code() {
+                        return Err(Error::refused(format!("copy {} has no up files", planned.id)));
+                    }
+                    let loaded = LoadedMigration {
+                        depends_on: plan.copy_dependencies(catalog, planned.original),
+                        copy_of: Some(planned.original.as_str().to_owned()),
+                        ..scanned.load().at(&path)?
+                    };
+                    // A copy runs with its original's definition (see the catalog).
+                    let copy = crate::leak::loaded_migration(&loaded, original.release);
+                    let checksum = crate::migration::MigrationChecksum::of(
+                        copy.files,
+                        &MigrationDefinition { id: copy.files.id, ..original.definition },
+                    );
+                    copies.push((planned.id.clone(), loaded));
+                    checksum
                 }
-                copies.push((planned.id.clone(), scanned.load()?));
-            }
+            };
+            checksums.push(ChecksumEntry { migration: planned.id.clone(), checksum: checksum.to_hex() });
         }
-        Ok(Outcome { releases_path, new_releases_text, copies })
+        let new_release = NewRelease {
+            release: ReleaseSettings {
+                name: plan.release_name.clone(),
+                parent: Some(plan.parent.as_str().to_owned()),
+                checksums,
+            },
+            development_parent: (plan.kind == SelectionKind::MainLine).then(|| plan.release_name.clone()),
+            satisfies: copies
+                .iter()
+                .map(|(id, loaded)| SatisfiesEntry {
+                    applied_migration: id.clone(),
+                    makes_unnecessary: loaded.copy_of.clone().unwrap_or_default(),
+                })
+                .collect(),
+            copies: copies
+                .iter()
+                .map(|(id, loaded)| CopyEntry {
+                    copy: id.clone(),
+                    original: loaded.copy_of.clone().unwrap_or_default(),
+                })
+                .collect(),
+            dependencies: copies
+                .iter()
+                .filter(|(_, loaded)| !loaded.depends_on.is_empty())
+                .map(|(id, loaded)| MigrationDependencies {
+                    migration: id.clone(),
+                    depends_on: loaded.depends_on.clone(),
+                })
+                .collect(),
+            removed_migrations: Vec::new(),
+        };
+        let new_settings_text = new_release
+            .add_to(&settings_text)
+            .map_err(|error| Error::refused(format!("{}: {}", settings_path.display(), error.problems.join("; "))))?;
+        Settings::parse(&new_settings_text).map_err(|error| Error::refused(error.to_string()))?;
+        Ok(Outcome { plan, settings_path, new_settings_text, copies })
     }
 
     /// The catalog as it would be after accepting, built in memory (for an
@@ -403,49 +413,67 @@ impl SelectionProposal {
         graph: &DependencyGraph,
     ) -> Result<MigrationCatalog, Error> {
         let outcome = self.outcome(catalog, graph)?;
-        let releases =
-            ReleasesFile::parse(&outcome.new_releases_text).map_err(|error| Error::refused(error.to_string()))?;
-        let leak = |text: &str| -> &'static str { Box::leak(text.to_owned().into_boxed_str()) };
-        let leak_list = |items: &[String]| -> &'static [&'static str] {
-            Box::leak(items.iter().map(|item| leak(item)).collect::<Vec<_>>().into_boxed_slice())
-        };
-        let mut release_definitions: Vec<ReleaseDefinition> = releases
-            .releases
+        let plan = &outcome.plan;
+        use crate::leak::{text as leak, texts as leak_list};
+        let tree = catalog.tree();
+        let ids = |migrations: &[MigrationId]| -> Vec<String> { migrations.iter().map(ToString::to_string).collect() };
+        let mut release_definitions: Vec<ReleaseDefinition> = tree
+            .releases()
             .iter()
+            .filter(|release| release.kind == crate::release::ReleaseKind::Released)
             .map(|release| {
                 ReleaseDefinition::released(
-                    leak(&release.name),
-                    release.parent.as_deref().map(leak),
-                    leak_list(&release.migrations),
+                    release.name.as_str(),
+                    release.parent.map(|parent| parent.as_str()),
+                    leak_list(&ids(&release.migrations)),
                 )
             })
             .collect();
-        release_definitions.push(ReleaseDefinition::development(
-            leak(&releases.development.parent),
-            leak_list(&releases.development.migrations),
+        let new_ids: Vec<String> = plan.migrations.iter().map(|planned| planned.id.clone()).collect();
+        release_definitions.push(ReleaseDefinition::released(
+            leak(&plan.release_name),
+            Some(plan.parent.as_str()),
+            leak_list(&new_ids),
         ));
-        let satisfies: Vec<Satisfies> = releases
-            .satisfies
-            .iter()
-            .map(|link| Satisfies {
-                applied_migration: leak(&link.applied_migration),
-                makes_unnecessary: leak(&link.makes_unnecessary),
+        let development = tree.release(tree.development());
+        release_definitions.push(match plan.kind {
+            SelectionKind::MainLine => {
+                ReleaseDefinition::development(leak(&plan.release_name), leak_list(&ids(&plan.remaining_development)))
+            }
+            SelectionKind::Backport => ReleaseDefinition::development(
+                development.parent.map_or("", |parent| parent.as_str()),
+                leak_list(&ids(&development.migrations)),
+            ),
+        });
+        let mut satisfies: Vec<Satisfies> = catalog
+            .satisfies_pairs()
+            .map(|(applied, unnecessary)| Satisfies {
+                applied_migration: applied.as_str(),
+                makes_unnecessary: unnecessary.as_str(),
             })
             .collect();
-        let development = catalog.tree().development();
+        for (id, loaded) in &outcome.copies {
+            satisfies.push(Satisfies {
+                applied_migration: leak(id),
+                makes_unnecessary: leak(loaded.copy_of.as_deref().unwrap_or_default()),
+            });
+        }
+        let development_name = tree.development();
         let mut migrations: Vec<EmbeddedMigration> =
             catalog.migrations().iter().map(|migration| *migration.files).collect();
         for (_, loaded) in &outcome.copies {
-            migrations.push(*crate::squash::leak_loaded_migration(loaded, development).files);
+            migrations.push(*crate::leak::loaded_migration(loaded, development_name).files);
         }
         let definitions: Vec<MigrationDefinition> =
             catalog.migrations().iter().map(|migration| migration.definition).collect();
         Ok(MigrationCatalog::build(CatalogDefinition {
             embedded: EmbeddedMigrations {
-                source_directory: catalog.source_directory(),
+                source: catalog.source().copied(),
                 migrations: Box::leak(migrations.into_boxed_slice()),
                 releases: Box::leak(release_definitions.into_boxed_slice()),
                 satisfies: Box::leak(satisfies.into_boxed_slice()),
+                released_checksums: None,
+                squashed: &[],
             },
             migration_definitions: Box::leak(definitions.into_boxed_slice()),
         })?)
@@ -453,75 +481,97 @@ impl SelectionProposal {
 
     /// Store a verification result in `selection.toml`.
     pub fn record_verification(&mut self, report: &VerificationReport) -> Result<(), Error> {
-        self.file.verification = Some(SelectionVerification {
-            passed: !report.has_failures(),
-            failures: report
-                .failures()
-                .map(|check| match &check.outcome {
-                    crate::verify::CheckOutcome::Failed(message) => format!("{}: {message}", check.name),
-                    other => format!("{}: {other:?}", check.name),
-                })
-                .collect(),
-        });
+        let verification = crate::squash::SquashVerification::from_report(report);
+        self.file.verification =
+            Some(SelectionVerification { passed: verification.passed, failures: verification.failures });
         self.write_file()
     }
 
-    /// Make the proposal the new release: check it is current, copy backport
-    /// migrations into the migrations directory, update `releases.toml`, and
-    /// delete the proposal. `report` is the optional verification; a report
-    /// with failures refuses.
+    /// Make the proposal the new release: check it is current, move the
+    /// release's migrations into `rel/<release>/`, record the release in the
+    /// settings file, and delete the proposal. `verified` is the optional verification of
+    /// [`SelectionProposal::resulting_catalog`]: failures refuse, and so do
+    /// copies whose files changed since that catalog was built (an edit or
+    /// an editor's autosave during verification would otherwise land
+    /// unverified SQL).
     pub fn accept(
         self,
         catalog: &MigrationCatalog,
         graph: &DependencyGraph,
-        report: Option<&VerificationReport>,
+        verified: Option<&VerifiedSelection>,
     ) -> Result<AcceptedSelection, Error> {
-        if report.is_some_and(VerificationReport::has_failures) {
+        let release_name = self.file.request.release_name.clone();
+        if verified.is_some_and(|verified| verified.report.has_failures()) {
             return Err(Error::refused(format!(
-                "the proposal for {} failed verification; nothing was changed",
-                self.file.request.release_name
+                "the proposal for {release_name} failed verification; nothing was changed"
             )));
         }
         let outcome = self.outcome(catalog, graph)?;
-        for (id, _) in &outcome.copies {
-            if self.migrations_directory.join(id).exists() {
-                return Err(Error::refused(format!("migration directory {id} already exists; nothing was changed")));
+        if let Some(verified) = verified {
+            let development = catalog.tree().development();
+            let changed: Vec<&str> = outcome
+                .copies
+                .iter()
+                .filter(|(id, loaded)| {
+                    crate::proposal_file::changed_since_verified(
+                        loaded,
+                        verified.catalog.find_migration(id),
+                        development,
+                    )
+                })
+                .map(|(id, _)| id.as_str())
+                .collect();
+            if !changed.is_empty() {
+                return Err(Error::refused(format!(
+                    "the release proposal for {release_name} changed while it was verified ({}); run accept again",
+                    changed.join(", ")
+                )));
             }
         }
-        // All or nothing: copies move into place and releases.toml is
-        // replaced through a temporary file, each logged so a failure
+        let release_folder = self.layout.release_path(&release_name);
+        // Main-line patch: the development migrations move; backport: the copies.
+        let moves: Vec<(PathBuf, PathBuf)> = match outcome.plan.kind {
+            SelectionKind::MainLine => outcome
+                .plan
+                .migrations
+                .iter()
+                .map(|planned| (self.layout.development_path().join(&planned.id), release_folder.join(&planned.id)))
+                .collect(),
+            SelectionKind::Backport => {
+                outcome.copies.iter().map(|(id, _)| (self.directory().join(id), release_folder.join(id))).collect()
+            }
+        };
+        for (from, to) in &moves {
+            if to.exists() || !from.is_dir() {
+                let problem = if to.exists() {
+                    format!("{} already exists", to.display())
+                } else {
+                    format!("{} is missing", from.display())
+                };
+                return Err(Error::refused(format!("{problem}; nothing was changed")));
+            }
+        }
+        // All or nothing: migrations move into place and the settings file
+        // is replaced through a temporary file, each logged so a failure
         // halfway is undone.
         let directory = self.directory();
-        let release_name = self.file.request.release_name.clone();
-        let mut changes = FileChanges::default();
-        let mut copied_migrations = Vec::new();
-        let applied = (|| -> std::io::Result<()> {
-            for (id, loaded) in &outcome.copies {
-                debug_assert_eq!(&loaded.migration_id, id);
-                changes.rename(&directory.join(id), &self.migrations_directory.join(id))?;
-                copied_migrations.push(id.clone());
-            }
-            changes.replace_file(&outcome.releases_path, &outcome.new_releases_text, &directory.join(RELEASES_FILE))
-        })();
-        if let Err(error) = applied {
-            let rolled_back = changes.roll_back();
-            let _ = fs::remove_file(directory.join(RELEASES_FILE));
-            return Err(match rolled_back {
-                Ok(()) => Error::refused(format!(
-                    "accepting the release proposal for {release_name} failed ({error}); nothing was changed"
-                )),
-                Err(left) => Error::refused(format!(
-                    "accepting the release proposal for {release_name} failed ({error}) and could not be undone \
-                     completely; fix by hand: {}",
-                    left.join("; ")
-                )),
-            });
-        }
+        let temporary_settings = directory.join(".settings.new");
+        let copied_migrations: Vec<String> = outcome.copies.iter().map(|(id, _)| id.clone()).collect();
+        FileChanges::apply_all_or_nothing(
+            &format!("accepting the release proposal for {release_name}"),
+            |changes| {
+                for (from, to) in &moves {
+                    changes.rename(from, to)?;
+                }
+                changes.replace_file(&outcome.settings_path, &outcome.new_settings_text, &temporary_settings)
+            },
+            || {
+                let _ = fs::remove_file(&temporary_settings);
+                let _ = fs::remove_dir(&release_folder);
+            },
+        )?;
         // The release exists now; deleting the proposal is cleanup.
-        let leftover = fs::remove_dir_all(&directory)
-            .err()
-            .map(|error| format!("could not delete {}: {error}; delete it by hand", directory.display()));
-        let _ = fs::remove_dir(self.migrations_directory.join(PROPOSALS_DIRECTORY));
+        let leftover = self.location().delete_after_accept();
         Ok(AcceptedSelection {
             release_name,
             copied_migrations,
@@ -531,57 +581,99 @@ impl SelectionProposal {
     }
 }
 
-/// What accepting writes.
-struct Outcome {
-    releases_path: PathBuf,
-    new_releases_text: String,
-    copies: Vec<(String, sqlx_schema_layout::LoadedMigration)>,
+/// A proposal's [`SelectionProposal::resulting_catalog`] and the result of
+/// verifying it, for [`SelectionProposal::accept`].
+#[derive(Debug)]
+pub struct VerifiedSelection {
+    /// The catalog that was verified.
+    pub catalog: Arc<MigrationCatalog>,
+    /// The verification's result.
+    pub report: VerificationReport,
 }
 
-fn proposal_directory(migrations_directory: &Path, release_name: &str) -> PathBuf {
-    migrations_directory.join(PROPOSALS_DIRECTORY).join(release_name)
+/// What accepting writes.
+struct Outcome {
+    plan: SelectionPlan,
+    settings_path: PathBuf,
+    new_settings_text: String,
+    copies: Vec<(String, LoadedMigration)>,
 }
 
 impl SelectionPlan {
-    /// Write the backport copy of `original` to `target`: its SQL files, and a
-    /// `migration.toml` whose dependencies point at what the new release's line
-    /// has (another copy, the migration itself, or the one that satisfies it).
+    /// Write the backport copy of `original` to `target`: its SQL files.
     fn write_copy(&self, catalog: &MigrationCatalog, original: MigrationId, target: &Path) -> Result<(), Error> {
         let migration = catalog.migration(original);
-        fs::create_dir_all(target)?;
-        for files in [&migration.files.up, &migration.files.down] {
-            for file in files.pre.iter().chain(files.post).chain(files.abort.iter()) {
-                fs::write(target.join(file.file_name), file.sql)?;
-            }
-        }
+        write_files(
+            target,
+            [&migration.files.up, &migration.files.down]
+                .into_iter()
+                .flat_map(|files| files.pre.iter().chain(files.post).chain(files.abort.iter()))
+                .map(|file| (file.file_name, file.sql)),
+        )
+    }
+
+    /// The declared dependencies of the copy of `original`: the original's,
+    /// pointing at what the new release's line has (another copy, the
+    /// migration itself, or the one that satisfies it).
+    fn copy_dependencies(&self, catalog: &MigrationCatalog, original: MigrationId) -> Vec<DeclaredDependency> {
         let lineage = catalog.tree().lineage(self.parent);
-        // copy_of marks it as the same change, so it runs with the original's
-        // MigrationDefinition unless the application gives it its own.
-        let mut manifest =
-            MigrationManifest { copy_of: Some(original.as_str().to_owned()), ..MigrationManifest::default() };
-        for dependency in migration.files.depends_on {
-            let renamed = if let Some(copy) =
-                self.migrations.iter().find(|planned| planned.original.as_str() == dependency.migration)
-            {
-                copy.id.clone()
-            } else if lineage.iter().any(|id| id.as_str() == dependency.migration) {
-                dependency.migration.to_owned()
-            } else if let Some(satisfying) = lineage.iter().find(|id| {
-                catalog
-                    .migrations_made_unnecessary_by(**id)
-                    .iter()
-                    .any(|unnecessary| unnecessary.as_str() == dependency.migration)
-            }) {
-                satisfying.as_str().to_owned()
-            } else {
-                dependency.migration.to_owned()
-            };
-            manifest.depends_on.push(sqlx_schema_layout::DeclaredDependency {
-                migration: renamed,
-                reason: dependency.reason.to_owned(),
-            });
+        catalog
+            .migration(original)
+            .files
+            .depends_on
+            .iter()
+            .map(|dependency| {
+                let renamed = if let Some(copy) =
+                    self.migrations.iter().find(|planned| planned.original.as_str() == dependency.migration)
+                {
+                    copy.id.clone()
+                } else if lineage.iter().any(|id| id.as_str() == dependency.migration) {
+                    dependency.migration.to_owned()
+                } else if let Some(satisfying) = lineage.iter().find(|id| {
+                    catalog
+                        .migrations_made_unnecessary_by(**id)
+                        .iter()
+                        .any(|unnecessary| unnecessary.as_str() == dependency.migration)
+                }) {
+                    satisfying.as_str().to_owned()
+                } else {
+                    dependency.migration.to_owned()
+                };
+                DeclaredDependency { migration: renamed, reason: dependency.reason.to_owned() }
+            })
+            .collect()
+    }
+}
+
+impl std::fmt::Display for AcceptedSelection {
+    /// The release with its migrations, and the copies made.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "release {} added with {}", self.release_name, self.migrations.join(", "))?;
+        if !self.copied_migrations.is_empty() {
+            write!(formatter, "\ncopied:  {}", self.copied_migrations.join(", "))?;
         }
-        fs::write(target.join(MIGRATION_FILE), manifest.to_toml())?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_file_reports_every_problem() {
+        let text = "kind = \"sideways\"\nrelease = 3\nselected = \"0001_a\"\n[[migration]]\nid = \"a\"\n";
+        let error = SelectionFile::parse(text).unwrap_err().join("; ");
+        for expected in [
+            "unknown kind `sideways`",
+            "`release` must be a string",
+            "`parent` must be a string",
+            "`selected` must be an array of strings",
+            "migration 1: `original` must be a string",
+            "migration 1: `needed_by` must be an array of strings",
+            "`warnings` must be an array of strings",
+        ] {
+            assert!(error.contains(expected), "missing {expected:?} in {error}");
+        }
     }
 }

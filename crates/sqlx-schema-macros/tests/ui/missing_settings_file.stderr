@@ -1,0 +1,9 @@
+error: the migrations have problems:
+         - sqlx-schema.toml is missing; it holds the release tree and the settings of the migrations
+
+ --> tests/ui/missing_settings_file.rs:3:24
+  |
+3 | const MIGRATIONS: () = sqlx_schema_macros::embed_migrations!();
+  |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the macro `sqlx_schema_macros::embed_migrations` (in Nightly builds, run with -Z macro-backtrace for more info)

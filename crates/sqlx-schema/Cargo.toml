@@ -11,19 +11,30 @@ keywords.workspace = true
 categories.workspace = true
 
 [features]
-default = ["sql-analysis"]
+default = ["cli", "sql-analysis"]
+# TLS for database connections (rustls with the Mozilla root certificates;
+# a private CA via `sslrootcert`). Not on by default: turn it on to reach a
+# database over a network. Without it `sslmode=prefer` (the default)
+# silently connects in plain text and `sslmode=require` fails. Use
+# `sslmode=verify-full` in production.
+tls = ["sqlx/tls-rustls-ring-webpki"]
+# The ready-made command line (`cli::MigrationCli`), built on clap. Programs
+# that only call the library (e.g. a server checking `Runner::ensure_ready`)
+# can leave it out.
+cli = ["dep:clap"]
 # Detect dependencies between migrations by parsing their SQL with PostgreSQL's
 # parser (pg_query). Building it needs a C compiler and libclang (bindgen).
 # Without it, every migration is assumed to depend on all earlier ones.
 sql-analysis = ["dep:pg_query"]
-# Start a throwaway PostgreSQL for verification (`verify --embedded`).
+# For tests only (as a dev-dependency feature): `ScratchServerSource::Embedded`
+# starts a throwaway PostgreSQL. Never enable it in a crate that is deployed.
 embedded = ["dep:postgresql_embedded"]
-# Bundle the PostgreSQL binaries into the executable at build time (no download at runtime).
+# The same, with the PostgreSQL binaries bundled into the test executable (no download).
 embedded-bundled = ["embedded", "postgresql_embedded/bundled"]
 
 [dependencies]
 async-trait.workspace = true
-clap.workspace = true
+clap = { workspace = true, optional = true }
 sqlx-schema-macros.workspace = true
 sqlx-schema-layout.workspace = true
 pg_query = { workspace = true, optional = true }

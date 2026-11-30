@@ -1,0 +1,24 @@
+[package]
+name = "sqlx-schema-cli"
+description = "The sqlx-schema command: create migration sets and migrations, and run a project's migration commands."
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories = ["database", "development-tools", "command-line-utilities"]
+
+[[bin]]
+name = "sqlx-schema"
+path = "src/main.rs"
+# Its documentation would overwrite the library sqlx-schema's (same name); `--help` documents it.
+doc = false
+
+[dependencies]
+sqlx-schema-layout.workspace = true
+clap.workspace = true
+
+[lints]
+workspace = true

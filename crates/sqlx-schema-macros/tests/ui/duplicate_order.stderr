@@ -1,5 +1,5 @@
-error: migrations directory has problems:
-         - migration r1_0001_create_person: `up.pre.sql` has the same direction, phase and order as another file (an unnumbered file counts as number 1)
+error: the migrations have problems:
+         - migration 0001_create_person: `up.pre.sql` has the same direction, phase and order as another file (an unnumbered file counts as number 1)
 
  --> tests/ui/duplicate_order.rs:2:24
   |

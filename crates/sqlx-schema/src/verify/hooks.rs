@@ -69,6 +69,7 @@ pub trait VerificationHooks: Send + Sync {
 }
 
 /// Hooks that do nothing: schema-only verification.
+#[derive(Debug)]
 pub struct NoVerificationHooks;
 
 impl VerificationHooks for NoVerificationHooks {}

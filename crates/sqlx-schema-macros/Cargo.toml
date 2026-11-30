@@ -1,6 +1,6 @@
 [package]
 name = "sqlx-schema-macros"
-description = "The embed_migrations! macro of sqlx-schema. Use it through the sqlx-schema crate."
+description = "The catalog! and embed_migrations! macros of sqlx-schema. Use them through the sqlx-schema crate."
 edition.workspace = true
 rust-version.workspace = true
 version.workspace = true

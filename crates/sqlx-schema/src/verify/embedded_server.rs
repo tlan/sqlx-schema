@@ -7,7 +7,7 @@ use std::str::FromStr;
 
 use sqlx::postgres::PgConnectOptions;
 
-use crate::error::Error;
+use crate::error::{Error, FileContext};
 
 /// Settings for an embedded server.
 #[derive(Clone, Debug)]
@@ -35,13 +35,23 @@ impl Default for EmbeddedServerSettings {
 ///
 /// A process that is killed cannot clean up; the next [`EmbeddedServer::start`]
 /// on the machine stops such orphaned servers and removes their directories
-/// (see [`Workspace`]).
+/// (see `Workspace`).
 pub struct EmbeddedServer {
     // Declared before `workspace`: fields drop in order, and the server must
     // be stopped before its directory is removed. Only held for its `Drop`.
     server: postgresql_embedded::PostgreSQL,
     administration: PgConnectOptions,
     _workspace: Workspace,
+}
+
+impl std::fmt::Debug for EmbeddedServer {
+    /// Where it listens, without the password.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("EmbeddedServer")
+            .field("administration", &crate::connection::Redacted(&self.administration))
+            .finish_non_exhaustive()
+    }
 }
 
 impl EmbeddedServer {
@@ -56,7 +66,6 @@ impl EmbeddedServer {
         const START_ATTEMPTS: usize = 3;
         let version = postgresql_embedded::VersionReq::parse(&settings.version)
             .map_err(|error| embedded_failure("invalid version", &error))?;
-        Workspace::remove_orphans();
         let mut attempt = 1;
         loop {
             match Self::start_once(&settings, version.clone()).await {
@@ -81,6 +90,7 @@ impl EmbeddedServer {
         let port = free_loopback_port().map_err(|error| other("finding a free port", &error))?;
         let defaults = postgresql_embedded::Settings::default();
         let workspace = Workspace::create(&defaults).map_err(|error| other("creating its directory", &error))?;
+        workspace.remove_orphans();
         let mut embedded_settings = postgresql_embedded::Settings {
             version,
             port,
@@ -154,15 +164,21 @@ const UNSTARTED_ORPHAN_AGE: std::time::Duration = std::time::Duration::from_secs
 impl Workspace {
     /// Takes over the empty temporary directory `defaults` created for the
     /// data directory and removes the one it created for the password file.
-    fn create(defaults: &postgresql_embedded::Settings) -> std::io::Result<Self> {
+    fn create(defaults: &postgresql_embedded::Settings) -> Result<Self, Error> {
         if let Some(password_directory) = defaults.password_file.parent() {
             // Only ever empty here; `remove_dir` refuses anything else.
             let _ = fs::remove_dir(password_directory);
         }
         let directory = defaults.data_dir.clone();
-        fs::create_dir_all(&directory)?;
-        let owner_lock = File::create(directory.join(OWNER_LOCK_FILE))?;
-        owner_lock.try_lock().map_err(std::io::Error::other)?;
+        fs::create_dir_all(&directory).at(&directory)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).at(&directory)?;
+        }
+        let lock_path = directory.join(OWNER_LOCK_FILE);
+        let owner_lock = File::create(&lock_path).at(&lock_path)?;
+        owner_lock.try_lock().map_err(std::io::Error::other).at(&lock_path)?;
         Ok(Workspace { directory, owner_lock: Some(owner_lock) })
     }
 
@@ -179,30 +195,143 @@ impl Workspace {
     /// still being set up or has no server to stop.
     /// A path that is not UTF-8 is not recorded; such an orphan is then
     /// left alone.
-    fn record_pg_ctl(&self, installation_directory: &Path) -> std::io::Result<()> {
+    fn record_pg_ctl(&self, installation_directory: &Path) -> Result<(), Error> {
         let pg_ctl = installation_directory.join("bin").join(format!("pg_ctl{}", std::env::consts::EXE_SUFFIX));
+        let record = self.directory.join(PG_CTL_FILE);
         match pg_ctl.to_str() {
-            Some(pg_ctl) => fs::write(self.directory.join(PG_CTL_FILE), pg_ctl),
+            Some(pg_ctl) => fs::write(&record, pg_ctl).at(&record),
             None => Ok(()),
         }
     }
 
-    /// Stops the servers of killed processes and removes their directories.
-    /// Best effort: anything that fails is left for the next start.
-    ///
+    /// Stops the servers of killed processes and removes their directories,
+    /// next to this workspace (the system's temporary directory). Best
+    /// effort: anything that fails is left for the next start.
+    fn remove_orphans(&self) {
+        if let Some(parent) = self.directory.parent() {
+            OrphanSearch::for_workspace(&self.directory).remove_orphans_in(parent);
+        }
+    }
+}
+
+/// What [`OrphanSearch::is_own`] expects to find.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Entry {
+    File,
+    Directory,
+}
+
+impl Entry {
+    fn matches(self, metadata: &fs::Metadata) -> bool {
+        match self {
+            Entry::File => metadata.is_file(),
+            Entry::Directory => metadata.is_dir(),
+        }
+    }
+}
+
+/// Finds the workspaces of killed processes of the same user.
+///
+/// The temporary directory is shared by every user of the machine (`/tmp`),
+/// so only directories that this user created can be trusted: anyone could
+/// plant a directory with a lock file and a `pg_ctl` file naming a program
+/// of theirs. On Unix a workspace must be a real directory (not a symbolic
+/// link) owned by the same user and private to it (like this process's own
+/// workspace, mode 0700), and its `pg_ctl` file a regular file owned by the
+/// user; the program it names must be called `pg_ctl` in a `bin` directory.
+/// (On Windows the temporary directory is per user.)
+struct OrphanSearch {
+    /// The owner of this process's own workspace.
+    #[cfg(unix)]
+    user: Option<u32>,
+}
+
+impl OrphanSearch {
+    fn for_workspace(own_workspace: &Path) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            OrphanSearch { user: fs::symlink_metadata(own_workspace).ok().map(|metadata| metadata.uid()) }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = own_workspace;
+            OrphanSearch {}
+        }
+    }
+
+    /// Whether `path` is an `entry` of that kind (never a symbolic link)
+    /// created by this user, and, for a directory, private to the user.
+    #[cfg(unix)]
+    fn is_own(&self, path: &Path, entry: Entry) -> bool {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let Some(user) = self.user else { return false };
+        let Ok(metadata) = fs::symlink_metadata(path) else { return false };
+        // Nobody else can add or replace files in a directory that is the
+        // user's and private, so files inside only need the right owner.
+        entry.matches(&metadata)
+            && metadata.uid() == user
+            && (entry == Entry::File || metadata.permissions().mode() & 0o077 == 0)
+    }
+
+    #[cfg(not(unix))]
+    fn is_own(&self, path: &Path, entry: Entry) -> bool {
+        fs::symlink_metadata(path).is_ok_and(|metadata| entry.matches(&metadata))
+    }
+
+    /// Whether other users cannot rename or replace this user's entries in
+    /// `parent` between the checks and their use: not world-writable, or
+    /// sticky (as `/tmp` is). A `TMPDIR` that anyone may change is not scanned.
+    fn entries_stay_put(parent: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            const STICKY: u32 = 0o1000;
+            fs::metadata(parent).is_ok_and(|metadata| {
+                let mode = metadata.permissions().mode();
+                mode & 0o002 == 0 || mode & STICKY != 0
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = parent;
+            true
+        }
+    }
+
+    /// The `pg_ctl` recorded in a workspace, if it can be trusted to run.
+    fn recorded_pg_ctl(&self, directory: &Path) -> Option<PathBuf> {
+        let record = directory.join(PG_CTL_FILE);
+        if !self.is_own(&record, Entry::File) {
+            return None;
+        }
+        let pg_ctl = PathBuf::from(fs::read_to_string(record).ok()?);
+        let expected_name = format!("pg_ctl{}", std::env::consts::EXE_SUFFIX);
+        let in_bin = pg_ctl.parent().and_then(Path::file_name).is_some_and(|name| name == "bin");
+        (pg_ctl.is_absolute() && in_bin && pg_ctl.file_name().is_some_and(|name| name == expected_name.as_str()))
+            .then_some(pg_ctl)
+    }
+
     /// A directory without a `pg_ctl` file belongs to a process killed
     /// before its server started (no server to stop), or to one that has
     /// created the lock file but not locked it yet; it is only removed once
     /// the lock file is older than [`UNSTARTED_ORPHAN_AGE`].
-    fn remove_orphans() {
-        let Ok(entries) = fs::read_dir(std::env::temp_dir()) else { return };
+    fn remove_orphans_in(&self, parent: &Path) {
+        if !Self::entries_stay_put(parent) {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(parent) else { return };
         for entry in entries.flatten() {
             let directory = entry.path();
+            if !self.is_own(&directory, Entry::Directory) || !self.is_own(&directory.join(OWNER_LOCK_FILE), Entry::File)
+            {
+                continue;
+            }
             let Ok(lock) = File::open(directory.join(OWNER_LOCK_FILE)) else { continue };
             if lock.try_lock().is_err() {
                 continue; // The owner is alive.
             }
-            let pg_ctl = fs::read_to_string(directory.join(PG_CTL_FILE)).ok();
+            let pg_ctl = self.recorded_pg_ctl(&directory);
             let age = lock
                 .metadata()
                 .and_then(|metadata| metadata.modified())
@@ -269,4 +398,84 @@ const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 fn free_loopback_port() -> std::io::Result<u16> {
     let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
     Ok(listener.local_addr()?.port())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    /// A directory that looks like an orphaned workspace, with a `pg_ctl`
+    /// file naming `bin/pg_ctl` under it: a script that leaves a marker file
+    /// next to the directory.
+    fn plant_orphan(parent: &Path, name: &str, mode: u32) -> (PathBuf, PathBuf) {
+        let directory = parent.join(name);
+        let bin = directory.join("payload").join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(directory.join("data")).unwrap();
+        fs::write(directory.join("data").join("postmaster.pid"), "1").unwrap();
+        fs::write(directory.join(OWNER_LOCK_FILE), "").unwrap();
+        let marker = parent.join(format!("{name}.ran"));
+        let pg_ctl = bin.join("pg_ctl");
+        fs::write(&pg_ctl, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+        fs::set_permissions(&pg_ctl, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(directory.join(PG_CTL_FILE), pg_ctl.to_str().unwrap()).unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(mode)).unwrap();
+        (directory, marker)
+    }
+
+    /// A fresh parent directory with this process's own (private) workspace in it.
+    fn scratch_parent(name: &str) -> (PathBuf, OrphanSearch) {
+        let parent = std::env::temp_dir().join(format!("sqlx-schema-orphan-test-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&parent);
+        let own = parent.join("own");
+        fs::create_dir_all(&own).unwrap();
+        fs::set_permissions(&own, fs::Permissions::from_mode(0o700)).unwrap();
+        (parent, OrphanSearch::for_workspace(&own))
+    }
+
+    #[test]
+    fn only_private_directories_of_the_same_user_are_treated_as_orphans() {
+        let (parent, search) = scratch_parent("private");
+        // Readable by others, as anything another user plants must be for
+        // us to open it: never run, never removed.
+        let (shared, shared_marker) = plant_orphan(&parent, "shared", 0o755);
+        // A private orphan, and a symbolic link to another one.
+        let (private, private_marker) = plant_orphan(&parent, "private", 0o700);
+        let (linked, linked_marker) = plant_orphan(&parent.join("own"), "linked", 0o700);
+        std::os::unix::fs::symlink(&linked, parent.join("link")).unwrap();
+
+        search.remove_orphans_in(&parent);
+        assert!(!shared_marker.exists() && shared.exists(), "a shared directory is left alone");
+        assert!(private_marker.exists() && !private.exists(), "the private orphan is stopped and removed");
+        assert!(!linked_marker.exists() && linked.exists(), "a symbolic link is not followed");
+        let _ = fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn a_shared_directory_without_the_sticky_bit_is_not_scanned() {
+        let (parent, search) = scratch_parent("not_sticky");
+        let (private, marker) = plant_orphan(&parent, "private", 0o700);
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o777)).unwrap();
+        search.remove_orphans_in(&parent);
+        assert!(!marker.exists() && private.exists(), "nothing is run or removed");
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o1777)).unwrap();
+        search.remove_orphans_in(&parent);
+        assert!(marker.exists() && !private.exists(), "sticky, like /tmp: cleaned up");
+        let _ = fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn a_recorded_program_not_named_bin_pg_ctl_is_not_run() {
+        let (parent, search) = scratch_parent("name");
+        let (directory, marker) = plant_orphan(&parent, "renamed", 0o700);
+        let bin = directory.join("payload").join("bin");
+        fs::rename(bin.join("pg_ctl"), bin.join("evil.sh")).unwrap();
+        fs::write(directory.join(PG_CTL_FILE), bin.join("evil.sh").to_str().unwrap()).unwrap();
+
+        search.remove_orphans_in(&parent);
+        assert!(!marker.exists(), "only bin/pg_ctl is ever run");
+        let _ = fs::remove_dir_all(&parent);
+    }
 }

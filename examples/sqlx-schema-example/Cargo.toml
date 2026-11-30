@@ -8,11 +8,10 @@ version.workspace = true
 license.workspace = true
 repository.workspace = true
 
-[features]
-embedded = ["sqlx-schema/embedded"]
-
 [dependencies]
-sqlx-schema.workspace = true
+# `tls` is not a default feature; an application reaching its database over
+# a network turns it on.
+sqlx-schema = { workspace = true, features = ["tls"] }
 serde.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
@@ -26,3 +25,11 @@ sqlx-schema = { workspace = true, features = ["embedded"] }
 
 [lints]
 workspace = true
+
+# The life of a migration set through the real `sqlx-schema` command and real
+# builds (slow): not part of `cargo test`; run with
+# `cargo test -p sqlx-schema-example --test lifecycle`.
+[[test]]
+name = "lifecycle"
+path = "lifecycle/main.rs"
+test = false

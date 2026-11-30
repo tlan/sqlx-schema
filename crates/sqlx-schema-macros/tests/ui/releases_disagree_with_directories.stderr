@@ -1,9 +1,0 @@
-error: releases.toml and the migration directories disagree:
-         - release R1 lists `r1_0003_missing`, but there is no such migration directory
-         - migration directory `r1_0002_unlisted` is not listed in any release of releases.toml
- --> tests/ui/releases_disagree_with_directories.rs:2:24
-  |
-2 | const MIGRATIONS: () = sqlx_schema_macros::embed_migrations!("fixtures/releases_disagree_with_directories");
-  |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  |
-  = note: this error originates in the macro `sqlx_schema_macros::embed_migrations` (in Nightly builds, run with -Z macro-backtrace for more info)

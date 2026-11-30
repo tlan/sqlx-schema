@@ -110,17 +110,13 @@ pub struct MigrationDirectory {
     pub up: DirectionFilePaths,
     /// Files of the down direction.
     pub down: DirectionFilePaths,
-    /// The migration's [`MIGRATION_FILE`](crate::MIGRATION_FILE), if it has one.
-    pub manifest: Option<crate::MigrationManifest>,
-    /// Path of that file.
-    pub manifest_path: Option<PathBuf>,
 }
 
 /// Problems found while scanning a migrations directory.
 #[derive(Debug)]
 pub struct ScanError {
     /// Every problem found, so all can be fixed at once.
-    pub problems: Vec<String>,
+    pub problems: Problems,
 }
 
 impl fmt::Display for ScanError {
@@ -158,16 +154,6 @@ pub fn is_ignored_file_name(file_name: &str) -> bool {
         || file_name.eq_ignore_ascii_case("desktop.ini")
 }
 
-/// Read every migration directory under `migrations_directory`, sorted by
-/// migration id. [`RELEASES_FILE`](crate::RELEASES_FILE) and
-/// [`PROPOSALS_DIRECTORY`](crate::PROPOSALS_DIRECTORY) are not migrations and
-/// are skipped.
-pub fn scan_migrations_directory(migrations_directory: &Path) -> Result<Vec<MigrationDirectory>, ScanError> {
-    let mut scanner = Scanner::default();
-    let migrations = scanner.migrations(migrations_directory);
-    scanner.problems.into_result(migrations, |problems| ScanError { problems })
-}
-
 /// Read the files of one migration directory, whose name is the id.
 pub fn scan_migration_directory_at(migration_path: &Path) -> Result<MigrationDirectory, ScanError> {
     let mut scanner = Scanner::default();
@@ -180,7 +166,7 @@ pub fn scan_migration_directory_at(migration_path: &Path) -> Result<MigrationDir
     };
     match migration {
         Some(migration) => scanner.problems.into_result(migration, |problems| ScanError { problems }),
-        None => Err(ScanError { problems: scanner.problems.into_vec() }),
+        None => Err(ScanError { problems: scanner.problems }),
     }
 }
 
@@ -195,31 +181,6 @@ struct Scanner {
 }
 
 impl Scanner {
-    /// The migrations under `migrations_directory` that could be read.
-    fn migrations(&mut self, migrations_directory: &Path) -> Vec<MigrationDirectory> {
-        let mut migrations = Vec::new();
-        for migration_path in self.listed_paths(migrations_directory) {
-            let migration_id = migration_path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            if migration_id == crate::RELEASES_FILE || migration_id == crate::PROPOSALS_DIRECTORY {
-                continue;
-            }
-            if !migration_path.is_dir() {
-                // Named relative to the migrations directory the macro call names,
-                // so the message does not depend on where the crate is checked out.
-                self.problems.push(format!("`{migration_id}` is not a directory; each migration is a directory"));
-                continue;
-            }
-            if !is_valid_migration_id(&migration_id) {
-                self.problems.push(invalid_migration_id(&migration_id));
-                continue;
-            }
-            if let Some(migration) = self.migration(&migration_path, migration_id) {
-                migrations.push(migration);
-            }
-        }
-        migrations
-    }
-
     /// The entries of a directory except ignored files, sorted so problems
     /// are reported the same way on every filesystem. A directory or entry
     /// that cannot be read is a problem, not something to skip silently.
@@ -246,22 +207,16 @@ impl Scanner {
     /// The files of one migration directory, or `None` when it has problems.
     fn migration(&mut self, migration_path: &Path, migration_id: String) -> Option<MigrationDirectory> {
         let problems_before = self.problems.len();
-        let mut migration = MigrationDirectory {
-            migration_id,
-            up: DirectionFilePaths::default(),
-            down: DirectionFilePaths::default(),
-            manifest: None,
-            manifest_path: None,
-        };
+        let mut migration =
+            MigrationDirectory { migration_id, up: DirectionFilePaths::default(), down: DirectionFilePaths::default() };
         for path in self.listed_paths(migration_path) {
             let file_name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
             let context = format!("migration {}", migration.migration_id);
-            if file_name == crate::MIGRATION_FILE {
-                match crate::MigrationManifest::read(&path) {
-                    Ok(manifest) => migration.manifest = Some(manifest),
-                    Err(error) => self.problems.extend_in(&context, error.problems),
-                }
-                migration.manifest_path = Some(path);
+            if file_name == "migration.toml" {
+                self.problems.push(format!(
+                    "{context}: migration.toml is no longer used; declare dependencies in the settings file's \
+                     [dependencies] and backport copies in its [copies]"
+                ));
                 continue;
             }
             let parsed = match MigrationFileName::parse(&file_name) {
@@ -327,21 +282,22 @@ pub struct LoadedMigration {
     pub up: LoadedDirectionFiles,
     /// Files of the down direction.
     pub down: LoadedDirectionFiles,
-    /// Dependencies declared in its `migration.toml`.
+    /// Its declared dependencies (from the settings file, or a proposal's file).
     pub depends_on: Vec<crate::DeclaredDependency>,
-    /// The original, when its `migration.toml` says it is a backport copy.
+    /// The original, when it is a backport copy.
     pub copy_of: Option<String>,
 }
 
 impl MigrationDirectory {
-    /// Read every file of this migration.
+    /// Read every file of this migration (without dependencies or
+    /// original, which are not in its directory).
     pub fn load(&self) -> std::io::Result<LoadedMigration> {
         Ok(LoadedMigration {
             migration_id: self.migration_id.clone(),
             up: load_direction(&self.up)?,
             down: load_direction(&self.down)?,
-            depends_on: self.manifest.as_ref().map(|manifest| manifest.depends_on.clone()).unwrap_or_default(),
-            copy_of: self.manifest.as_ref().and_then(|manifest| manifest.copy_of.clone()),
+            depends_on: Vec::new(),
+            copy_of: None,
         })
     }
 
@@ -356,7 +312,9 @@ impl MigrationDirectory {
 fn load_file(path: &Path) -> std::io::Result<LoadedSqlFile> {
     Ok(LoadedSqlFile {
         file_name: path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
-        sql: fs::read_to_string(path)?,
+        // The error names the file: callers report it as is.
+        sql: fs::read_to_string(path)
+            .map_err(|error| std::io::Error::new(error.kind(), format!("{}: {error}", path.display())))?,
     })
 }
 
@@ -384,24 +342,16 @@ mod tests {
 
     #[test]
     fn editor_and_operating_system_files_are_ignored() {
-        let root = std::env::temp_dir().join(format!("sqlx_schema_layout_ignored_{}", std::process::id()));
-        let migration = root.join("r1_0001_create");
+        let migration = std::env::temp_dir().join(format!("sqlx_schema_layout_ignored_{}", std::process::id()));
         fs::create_dir_all(&migration).unwrap();
-        for (path, contents) in [
-            (migration.join("up.pre.sql"), "SELECT 1;"),
-            (migration.join(".up.pre.sql.swp"), "x"),
-            (migration.join("up.pre.sql~"), "x"),
-            (root.join(".DS_Store"), "x"),
-            (root.join("Thumbs.db"), "x"),
-            (root.join(".gitkeep"), ""),
-        ] {
-            fs::write(path, contents).unwrap();
+        for (name, contents) in
+            [("up.pre.sql", "SELECT 1;"), (".up.pre.sql.swp", "x"), ("up.pre.sql~", "x"), ("Thumbs.db", "x")]
+        {
+            fs::write(migration.join(name), contents).unwrap();
         }
-        let scanned = scan_migrations_directory(&root);
-        let _ = fs::remove_dir_all(&root);
-        let migrations = scanned.unwrap();
-        assert_eq!(migrations.len(), 1);
-        assert_eq!(migrations[0].up.pre.len(), 1);
+        let scanned = scan_migration_directory_at(&migration);
+        let _ = fs::remove_dir_all(&migration);
+        assert_eq!(scanned.unwrap().up.pre.len(), 1);
         assert!(!is_ignored_file_name("up.pre.sql.orig"), "merge leftovers are reported, not hidden");
     }
 
@@ -414,7 +364,7 @@ mod tests {
 
     #[test]
     fn validates_migration_ids() {
-        assert!(is_valid_migration_id("r2_0001_split_name"));
+        assert!(is_valid_migration_id("0004_split_name"));
         assert!(!is_valid_migration_id("R2-split"));
         assert!(!is_valid_migration_id(""));
     }

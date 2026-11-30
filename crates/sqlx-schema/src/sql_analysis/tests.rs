@@ -472,9 +472,10 @@ fn independent_migrations_have_no_edges() {
 
 /// The up SQL of an example migration, as `(file_name, sql)` in run order.
 fn example_up_files(migration: &str) -> Vec<(String, String)> {
-    let directory =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/sqlx-schema-example/migrations").join(migration);
-    let scanned = sqlx_schema_layout::scan_migration_directory_at(&directory).unwrap();
+    let crate_directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/sqlx-schema-example");
+    let (layout, settings) = sqlx_schema_layout::MigrationsLayout::locate(&crate_directory).unwrap();
+    let tree = layout.scan(&settings).unwrap();
+    let (_, scanned) = tree.find(migration).unwrap_or_else(|| panic!("no example migration {migration}"));
     let loaded = scanned.load().unwrap();
     loaded.up.pre.iter().chain(&loaded.up.post).map(|file| (file.file_name.clone(), file.sql.clone())).collect()
 }
@@ -482,16 +483,16 @@ fn example_up_files(migration: &str) -> Vec<(String, String)> {
 #[test]
 fn example_migrations_on_the_main_line() {
     let ids = [
-        "r1_0001_create_person",
-        "r1p1_0001_add_email",
-        "r1p2_0001_email_index",
-        "r2_0001_split_name",
-        "r2_0002_normalize_names",
-        "r2_0003_document_whitespace",
-        "r2p1_0001_lowercase_email",
-        "r3_0001_display_name_index",
-        "dev_0001_add_phone",
-        "dev_0002_phone_index",
+        "0001_create_person",
+        "0002_add_email",
+        "0003_email_index",
+        "0004_split_name",
+        "0005_normalize_names",
+        "0006_document_whitespace",
+        "0008_lowercase_email",
+        "0009_display_name_index",
+        "0010_add_phone",
+        "0011_phone_index",
     ];
     let analyses: Vec<MigrationAnalysis> = ids
         .iter()
@@ -512,21 +513,21 @@ fn example_migrations_on_the_main_line() {
     assert_eq!(
         edges,
         [
-            edge("r1p1_0001_add_email", "r1_0001_create_person"),
-            edge("r1p2_0001_email_index", "r1_0001_create_person"),
-            edge("r1p2_0001_email_index", "r1p1_0001_add_email"),
-            edge("r2_0001_split_name", "r1_0001_create_person"),
-            edge("r2_0002_normalize_names", "r1_0001_create_person"),
+            edge("0002_add_email", "0001_create_person"),
+            edge("0003_email_index", "0001_create_person"),
+            edge("0003_email_index", "0002_add_email"),
+            edge("0004_split_name", "0001_create_person"),
+            edge("0005_normalize_names", "0001_create_person"),
             // The phone and email work does not depend on the name split, and
-            // r2_0002's dependency on r2_0001 is in its Rust code, which is why
-            // it declares it in migration.toml.
-            edge("r2p1_0001_lowercase_email", "r1_0001_create_person"),
-            edge("r2p1_0001_lowercase_email", "r1p1_0001_add_email"),
-            edge("r3_0001_display_name_index", "r1_0001_create_person"),
-            edge("r3_0001_display_name_index", "r2_0002_normalize_names"),
-            edge("dev_0001_add_phone", "r1_0001_create_person"),
-            edge("dev_0002_phone_index", "r1_0001_create_person"),
-            edge("dev_0002_phone_index", "dev_0001_add_phone"),
+            // 0005's dependency on 0004 is in its Rust code, which is why
+            // it declares it in the settings file.
+            edge("0008_lowercase_email", "0001_create_person"),
+            edge("0008_lowercase_email", "0002_add_email"),
+            edge("0009_display_name_index", "0001_create_person"),
+            edge("0009_display_name_index", "0005_normalize_names"),
+            edge("0010_add_phone", "0001_create_person"),
+            edge("0011_phone_index", "0001_create_person"),
+            edge("0011_phone_index", "0010_add_phone"),
         ]
     );
 }

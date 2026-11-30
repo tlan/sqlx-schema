@@ -10,11 +10,19 @@
 //!   with the rest, in their old order.
 //! * **Backport**: any other parent, e.g. `R2p2` on `R2p1` while the main
 //!   line is at `R3`. The selected migrations and what they need that the
-//!   parent's line lacks are copied under new ids (`<prefix>_<number>_<name>`)
-//!   into the new release, each with a `[[satisfies]]` link to its original
-//!   so no database runs the change twice.
+//!   parent's line lacks are copied under new ids (following the naming
+//!   scheme, with the originals' descriptions) into the new release, each
+//!   with a `[satisfies]` link to its original so no database runs the
+//!   change twice.
 //!
 //! Planning needs only the catalog and the [`DependencyGraph`]; no database.
+//!
+//! Memory: backport copies read from proposal files (in
+//! [`SelectionProposal::resulting_catalog`] and `accept`) are turned into catalog
+//! [`Migration`](crate::Migration)s, which refer to `'static` files, so
+//! their text is leaked (a few kilobytes per migration, per call). That is
+//! fine for the one-shot commands this is for; a long-running program should
+//! not call it in a loop.
 
 mod proposal;
 
@@ -33,20 +41,20 @@ pub struct SelectionRequest {
     pub release_name: String,
     /// The release it builds on.
     pub parent: String,
-    /// The migrations wanted in it; what they need is added.
+    /// The migrations wanted in it; what they need is added. A backport
+    /// copies them under new ids that follow the naming scheme (the next
+    /// numbers, or the current time) and keep the originals' descriptions.
     pub migrations: Vec<String>,
-    /// Id prefix for the copies of a backport, e.g. `r2p2` gives
-    /// `r2p2_0001_add_phone`. Not used for a main-line patch.
-    pub copy_prefix: Option<String>,
 }
 
 pub use proposal::{
     AcceptedSelection, ProposedSelectionMigration, SELECTION_FILE, SelectionFile, SelectionProposal,
-    SelectionVerification,
+    SelectionVerification, VerifiedSelection,
 };
 
 /// Whether the new release continues the main line or backports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SelectionKind {
     /// On the main head; the migrations move out of development.
     MainLine,
@@ -56,6 +64,7 @@ pub enum SelectionKind {
 
 /// One migration of the new release.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PlannedMigration {
     /// The migration as it is now.
     pub original: MigrationId,
@@ -70,6 +79,7 @@ pub struct PlannedMigration {
 
 /// The new release, as planned.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct SelectionPlan {
     /// Its name.
     pub release_name: String,
@@ -197,7 +207,7 @@ impl SelectionPlan {
             if !not_analysed.is_empty() && catalog.migration(member.original).files.depends_on.is_empty() {
                 warnings.push(format!(
                     "`{}` has parts the analysis cannot see ({}) and declares no dependencies; \
-                     check by hand what it needs (and declare it in its migration.toml)",
+                     check by hand what it needs (and declare it in the settings file's [dependencies])",
                     member.original,
                     not_analysed.join("; ")
                 ));
@@ -233,7 +243,7 @@ impl Target {
     /// Check the request's names and work out the parent and the kind.
     fn resolve(catalog: &MigrationCatalog, request: &SelectionRequest) -> Result<Self, Error> {
         let tree = catalog.tree();
-        crate::squash::check_release_name(&request.release_name)?;
+        crate::proposal_file::check_release_name(&request.release_name)?;
         if tree.find(&request.release_name).is_some() {
             return Err(Error::refused(format!("release {} already exists", request.release_name)));
         }
@@ -246,12 +256,6 @@ impl Target {
             return Err(Error::refused("select at least one migration"));
         }
         let kind = if parent == tree.main_head() { SelectionKind::MainLine } else { SelectionKind::Backport };
-        if kind == SelectionKind::MainLine && request.copy_prefix.is_some() {
-            return Err(Error::refused(format!(
-                "{parent} is the main head, so this is a main-line patch, which copies nothing; \
-                 drop the copy prefix, or choose an older parent for a backport"
-            )));
-        }
         let available = tree
             .lineage(parent)
             .into_iter()
@@ -285,23 +289,17 @@ impl Target {
         Ok(selection)
     }
 
-    /// A backport's members as copies `<prefix>_<n>_<name>`.
+    /// A backport's members as copies: new ids after every existing one
+    /// (by the naming scheme), with the originals' descriptions.
     fn copies(&self, catalog: &MigrationCatalog, closure: Vec<ClosureMember>) -> Result<Vec<PlannedMigration>, Error> {
-        let prefix = self
-            .request
-            .copy_prefix
-            .as_deref()
-            .ok_or_else(|| Error::refused("a backport copies migrations; give an id prefix for the copies"))?;
+        let descriptions: Vec<&str> =
+            closure.iter().map(|member| sqlx_schema_layout::description_of(member.migration.as_str())).collect();
+        let existing = catalog.migrations().iter().map(|migration| migration.id.as_str());
+        let ids = catalog.naming().new_ids(existing, &descriptions, std::time::SystemTime::now());
         let mut copies = Vec::new();
-        for (index, member) in closure.into_iter().enumerate() {
-            let id = format!("{prefix}_{:04}_{}", index + 1, name_part(member.migration.as_str()));
+        for (member, id) in closure.into_iter().zip(ids) {
             if !MigrationId::is_valid(&id) {
-                return Err(Error::refused(format!(
-                    "copy id `{id}` is not a valid migration id; choose another prefix"
-                )));
-            }
-            if catalog.find_migration(&id).is_some() {
-                return Err(Error::refused(format!("migration {id} already exists; choose another prefix")));
+                return Err(Error::refused(format!("copy id `{id}` is not a valid migration id")));
             }
             copies.push(PlannedMigration {
                 original: member.migration,
@@ -365,13 +363,36 @@ fn run_order(
     Ok(deepest.map(|release| tree.lineage(release)).unwrap_or_default())
 }
 
-/// `add_phone` from `dev_0001_add_phone`: the part after a `<prefix>_<number>_`
-/// head, or the whole id when it has no such head.
-fn name_part(id: &str) -> &str {
-    let mut parts = id.splitn(3, '_');
-    match (parts.next(), parts.next(), parts.next()) {
-        (Some(_), Some(number), Some(rest)) if !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()) => rest,
-        _ => id,
+impl std::fmt::Display for SelectionPlan {
+    /// The new release, each migration with why it is included (and what
+    /// needs it), what development keeps, and the warnings.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kind = match self.kind {
+            SelectionKind::MainLine => "main-line patch",
+            SelectionKind::Backport => "backport",
+        };
+        write!(formatter, "{} on {} ({kind}):", self.release_name, self.parent)?;
+        for planned in &self.migrations {
+            let copy = if planned.id == planned.original.as_str() {
+                String::new()
+            } else {
+                format!(" (copy of {})", planned.original)
+            };
+            let why = if planned.selected { "selected" } else { "needed" };
+            write!(formatter, "\n  {}{copy}: {why}", planned.id)?;
+            for edge in &planned.needed_by {
+                write!(formatter, "\n      by {}: {}", edge.migration, edge.reason)?;
+            }
+        }
+        if self.kind == SelectionKind::MainLine {
+            let remaining: Vec<&str> = self.remaining_development.iter().map(|id| id.as_str()).collect();
+            let remaining = if remaining.is_empty() { "nothing".to_owned() } else { remaining.join(", ") };
+            write!(formatter, "\ndevelopment keeps: {remaining}")?;
+        }
+        for warning in &self.warnings {
+            write!(formatter, "\nwarning: {warning}")?;
+        }
+        Ok(())
     }
 }
 
@@ -398,50 +419,47 @@ mod tests {
         DeclaredDependency { migration, reason: "test" }
     }
 
-    /// R1 ─┬─ R1p1 (r1p1_0001_fix, a backport of r2_0002_fix)
-    ///     └─ R2 (r2_0001_table, r2_0002_fix) ── development (dev_0001 .. dev_0004)
+    /// R1 ─┬─ R1p1 (0004_fix, a backport of 0003_fix)
+    ///     └─ R2 (0002_table, 0003_fix) ── development (0005 .. 0008)
     ///
-    /// dev_0003 needs dev_0001, which needs r2_0001; dev_0002 and dev_0004 need nothing.
+    /// 0007 needs 0005, which needs 0002; 0006 and 0008 need nothing.
     fn catalog() -> MigrationCatalog {
         static MIGRATIONS: &[EmbeddedMigration] = &[
-            migration("r1_0001_base", &[]),
-            migration("r1p1_0001_fix", &[]),
-            migration("r2_0001_table", &[]),
-            migration("r2_0002_fix", &[]),
-            migration("dev_0001_column", &[on("r2_0001_table")]),
-            migration("dev_0002_index", &[]),
-            migration("dev_0003_backfill", &[on("dev_0001_column")]),
-            migration("dev_0004_view", &[]),
+            migration("0001_base", &[]),
+            migration("0004_fix", &[]),
+            migration("0002_table", &[]),
+            migration("0003_fix", &[]),
+            migration("0005_column", &[on("0002_table")]),
+            migration("0006_index", &[]),
+            migration("0007_backfill", &[on("0005_column")]),
+            migration("0008_view", &[]),
         ];
         static RELEASES: &[ReleaseDefinition] = &[
-            ReleaseDefinition::released("R1", None, &["r1_0001_base"]),
-            ReleaseDefinition::released("R2", Some("R1"), &["r2_0001_table", "r2_0002_fix"]),
-            ReleaseDefinition::released("R1p1", Some("R1"), &["r1p1_0001_fix"]),
-            ReleaseDefinition::development(
-                "R2",
-                &["dev_0001_column", "dev_0002_index", "dev_0003_backfill", "dev_0004_view"],
-            ),
+            ReleaseDefinition::released("R1", None, &["0001_base"]),
+            ReleaseDefinition::released("R2", Some("R1"), &["0002_table", "0003_fix"]),
+            ReleaseDefinition::released("R1p1", Some("R1"), &["0004_fix"]),
+            ReleaseDefinition::development("R2", &["0005_column", "0006_index", "0007_backfill", "0008_view"]),
         ];
-        static SATISFIES: &[Satisfies] =
-            &[Satisfies { applied_migration: "r1p1_0001_fix", makes_unnecessary: "r2_0002_fix" }];
+        static SATISFIES: &[Satisfies] = &[Satisfies { applied_migration: "0004_fix", makes_unnecessary: "0003_fix" }];
         MigrationCatalog::build(CatalogDefinition {
             embedded: EmbeddedMigrations {
-                source_directory: "",
+                source: None,
                 migrations: MIGRATIONS,
                 releases: RELEASES,
                 satisfies: SATISFIES,
+                released_checksums: None,
+                squashed: &[],
             },
             migration_definitions: &[],
         })
         .unwrap()
     }
 
-    fn request(name: &str, parent: &str, migrations: &[&str], prefix: Option<&str>) -> SelectionRequest {
+    fn request(name: &str, parent: &str, migrations: &[&str]) -> SelectionRequest {
         SelectionRequest {
             release_name: name.to_owned(),
             parent: parent.to_owned(),
             migrations: migrations.iter().map(|id| (*id).to_owned()).collect(),
-            copy_prefix: prefix.map(str::to_owned),
         }
     }
 
@@ -453,30 +471,26 @@ mod tests {
     fn main_line_patch_takes_the_selection_and_what_it_needs_out_of_development() {
         let catalog = catalog();
         let graph = DependencyGraph::declared(&catalog);
-        let plan = SelectionPlan::plan(&catalog, &graph, &request("R2p1", "R2", &["dev_0003_backfill"], None)).unwrap();
+        let plan = SelectionPlan::plan(&catalog, &graph, &request("R2p1", "R2", &["0007_backfill"])).unwrap();
         assert_eq!(plan.kind, SelectionKind::MainLine);
-        assert_eq!(ids(&plan), ["dev_0001_column", "dev_0003_backfill"]);
+        assert_eq!(ids(&plan), ["0005_column", "0007_backfill"]);
         assert!(!plan.migrations[0].selected && plan.migrations[1].selected);
         let remaining: Vec<&str> = plan.remaining_development.iter().map(|id| id.as_str()).collect();
-        assert_eq!(remaining, ["dev_0002_index", "dev_0004_view"]);
-        assert_eq!(
-            plan.warnings,
-            ["`dev_0003_backfill` now runs before `dev_0002_index`, which ran before it until now"]
-        );
+        assert_eq!(remaining, ["0006_index", "0008_view"]);
+        assert_eq!(plan.warnings, ["`0007_backfill` now runs before `0006_index`, which ran before it until now"]);
     }
 
     #[test]
     fn backport_copies_what_the_old_line_lacks_and_skips_what_it_has() {
         let catalog = catalog();
         let graph = DependencyGraph::declared(&catalog);
-        let plan =
-            SelectionPlan::plan(&catalog, &graph, &request("R1p2", "R1p1", &["dev_0003_backfill"], Some("r1p2")))
-                .unwrap();
+        let plan = SelectionPlan::plan(&catalog, &graph, &request("R1p2", "R1p1", &["0007_backfill"])).unwrap();
         assert_eq!(plan.kind, SelectionKind::Backport);
-        // r2_0001_table is not on the R1 line, so it is copied too.
-        assert_eq!(ids(&plan), ["r1p2_0001_table", "r1p2_0002_column", "r1p2_0003_backfill"]);
+        // 0002_table is not on the R1 line, so it is copied too.
+        // The copies follow the highest id and keep the originals' descriptions.
+        assert_eq!(ids(&plan), ["0009_table", "0010_column", "0011_backfill"]);
         let originals: Vec<&str> = plan.migrations.iter().map(|planned| planned.original.as_str()).collect();
-        assert_eq!(originals, ["r2_0001_table", "dev_0001_column", "dev_0003_backfill"]);
+        assert_eq!(originals, ["0002_table", "0005_column", "0007_backfill"]);
         assert!(plan.remaining_development.is_empty());
     }
 
@@ -484,9 +498,8 @@ mod tests {
     fn backport_of_a_migration_the_line_already_satisfies_is_refused() {
         let catalog = catalog();
         let graph = DependencyGraph::declared(&catalog);
-        let error = SelectionPlan::plan(&catalog, &graph, &request("R1p2", "R1p1", &["r2_0002_fix"], Some("r1p2")))
-            .unwrap_err();
-        assert!(error.to_string().contains("R1p1 already has `r2_0002_fix`"), "{error}");
+        let error = SelectionPlan::plan(&catalog, &graph, &request("R1p2", "R1p1", &["0003_fix"])).unwrap_err();
+        assert!(error.to_string().contains("R1p1 already has `0003_fix`"), "{error}");
     }
 
     #[cfg(feature = "sql-analysis")]
@@ -498,31 +511,33 @@ mod tests {
         static MIGRATIONS: &[EmbeddedMigration] = &[
             EmbeddedMigration {
                 up: DirectionFiles { pre: CREATE, post: &[], abort: None },
-                ..migration("r1_person", &[])
+                ..migration("0001_person", &[])
             },
             EmbeddedMigration {
                 up: DirectionFiles { pre: AUDIT, post: &[], abort: None },
-                ..migration("dev_audit", &[])
+                ..migration("0002_audit", &[])
             },
         ];
         static RELEASES: &[ReleaseDefinition] = &[
-            ReleaseDefinition::released("R1", None, &["r1_person"]),
-            ReleaseDefinition::development("R1", &["dev_audit"]),
+            ReleaseDefinition::released("R1", None, &["0001_person"]),
+            ReleaseDefinition::development("R1", &["0002_audit"]),
         ];
         let catalog = MigrationCatalog::build(CatalogDefinition {
             embedded: EmbeddedMigrations {
-                source_directory: "",
+                source: None,
                 migrations: MIGRATIONS,
                 releases: RELEASES,
                 satisfies: &[],
+                released_checksums: None,
+                squashed: &[],
             },
             migration_definitions: &[],
         })
         .unwrap();
         let graph = DependencyGraph::for_catalog(&catalog);
-        let plan = SelectionPlan::plan(&catalog, &graph, &request("R1p1", "R1", &["dev_audit"], None)).unwrap();
+        let plan = SelectionPlan::plan(&catalog, &graph, &request("R1p1", "R1", &["0002_audit"])).unwrap();
         assert!(
-            plan.warnings.iter().any(|warning| warning.contains("`dev_audit` uses")
+            plan.warnings.iter().any(|warning| warning.contains("`0002_audit` uses")
                 && warning.contains("table audit_log")
                 && !warning.contains("table person")),
             "{:?}",
@@ -534,13 +549,9 @@ mod tests {
     fn a_selection_from_two_unrelated_lines_is_refused() {
         let catalog = catalog();
         let graph = DependencyGraph::declared(&catalog);
-        let error = SelectionPlan::plan(
-            &catalog,
-            &graph,
-            &request("R1p2", "R1", &["r1p1_0001_fix", "dev_0002_index"], Some("r1p2")),
-        )
-        .unwrap_err()
-        .to_string();
+        let error = SelectionPlan::plan(&catalog, &graph, &request("R1p2", "R1", &["0004_fix", "0006_index"]))
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("release lines that do not contain each other"), "{error}");
     }
 
@@ -549,25 +560,16 @@ mod tests {
         let catalog = catalog();
         let graph = DependencyGraph::declared(&catalog);
         for (request, expected) in [
-            (request("R2", "R2", &["dev_0002_index"], None), "already exists"),
-            (request("R2p1", "development", &["dev_0002_index"], None), "is not a released release"),
-            (request("R2p1", "R2", &[], None), "at least one"),
-            (request("R2p1", "R2", &["r2_0001_table"], None), "R2 already has"),
-            (request("R2p1", "R2", &["nothing"], None), "there is no migration"),
-            (request("R1p2", "R1p1", &["dev_0002_index"], None), "give an id prefix"),
-            (request("R2p1", "R2", &["dev_0002_index"], Some("r2p1")), "drop the copy prefix"),
-            (request("../x", "R2", &["dev_0002_index"], None), "may only contain"),
+            (request("R2", "R2", &["0006_index"]), "already exists"),
+            (request("R2p1", "development", &["0006_index"]), "is not a released release"),
+            (request("R2p1", "R2", &[]), "at least one"),
+            (request("R2p1", "R2", &["0002_table"]), "R2 already has"),
+            (request("R2p1", "R2", &["nothing"]), "there is no migration"),
+            (request("../x", "R2", &["0006_index"]), "is not allowed in folder names"),
+            (request("development", "R2", &["0006_index"]), "reserved for the development migrations"),
         ] {
             let error = SelectionPlan::plan(&catalog, &graph, &request).unwrap_err().to_string();
             assert!(error.contains(expected), "{expected:?} not in {error:?}");
         }
-    }
-
-    #[test]
-    fn name_part_drops_the_prefix_and_number() {
-        assert_eq!(name_part("dev_0001_add_phone"), "add_phone");
-        assert_eq!(name_part("r2p1_12_fix"), "fix");
-        assert_eq!(name_part("cleanup"), "cleanup");
-        assert_eq!(name_part("dev_x_add"), "dev_x_add");
     }
 }

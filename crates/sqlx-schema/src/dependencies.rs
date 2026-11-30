@@ -4,12 +4,11 @@
 //! migration needs: migration 5 may need none of 1-4, or only one of them.
 //! Edges come from two sources:
 //!
-//! * declared in a migration's `migration.toml` (for dependencies the SQL
+//! * declared in the settings file's `[dependencies]` (for dependencies the SQL
 //!   does not show, such as Rust code reading what another migration wrote);
 //! * detected from the SQL text (objects a migration uses or changes that an
-//!   earlier migration created or changed) by [`crate::sql_analysis`];
-//!   [`DependencyGraph::for_catalog`] adds them, [`DependencyGraph::add_detected`]
-//!   adds single ones.
+//!   earlier migration created or changed) by PostgreSQL's parser (`pg_query`, the `sql-analysis` feature);
+//!   [`DependencyGraph::for_catalog`] adds them.
 //!
 //! Selecting migrations for a release takes the [closure](DependencyGraph::closure):
 //! the selection plus everything it needs that the target does not have yet.
@@ -20,9 +19,10 @@ use std::fmt;
 
 use crate::catalog::MigrationCatalog;
 use crate::migration::{Direction, MigrationId};
+pub use crate::sql_analysis::UnanalysedStatement;
 use crate::sql_analysis::{
-    ANALYSIS_AVAILABLE, Change, Definition, MigrationAnalysis, QualifiedName, SqlObject, UnanalysedStatement,
-    analyse_migration, infer_dependencies,
+    ANALYSIS_AVAILABLE, Change, Definition, MigrationAnalysis, QualifiedName, SqlObject, analyse_migration,
+    infer_dependencies_from,
 };
 
 /// Why [`DependencyGraph::for_catalog`] assumes dependencies in a build
@@ -34,8 +34,9 @@ pub const RUST_CODE: &str = "Rust code";
 
 /// Why one migration depends on another.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DependencyReason {
-    /// Declared in `migration.toml`, with its reason.
+    /// Declared in the settings file's `[dependencies]`, with its reason.
     Declared(String),
     /// Found in the SQL: the database objects both migrations touch, e.g.
     /// `column public.person.phone`.
@@ -56,6 +57,7 @@ impl fmt::Display for DependencyReason {
 
 /// `migration` needs `depends_on` to have run first.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct DependencyEdge {
     /// The dependent migration.
     pub migration: MigrationId,
@@ -67,6 +69,7 @@ pub struct DependencyEdge {
 
 /// A migration the closure of a selection contains.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ClosureMember {
     /// The migration.
     pub migration: MigrationId,
@@ -112,18 +115,22 @@ impl DependencyGraph {
                 analysis.unanalysed.push(UnanalysedStatement {
                     file_name: RUST_CODE.to_owned(),
                     line: 0,
-                    reason: "not analysed; declare what it needs in migration.toml".to_owned(),
+                    reason: "not analysed; declare what it needs in the settings file".to_owned(),
                 });
             }
             graph.analyses.insert(migration.id, analysis);
         }
+        // What runs before a migration is the same on every line through its
+        // release (the ancestors' lineage, then the release's earlier
+        // migrations), so each release's migrations are compared once.
         let tree = catalog.tree();
-        for line_end in tree.releases().iter().filter(|release| release.children.is_empty()) {
-            let lineage = tree.lineage(line_end.name);
+        for release in tree.releases() {
+            let lineage = tree.lineage(release.name);
+            let first_own = lineage.len() - release.migrations.len();
             if !ANALYSIS_AVAILABLE {
                 // Nothing can be detected, so nothing may be assumed
                 // independent: each migration needs everything before it.
-                for (index, migration) in lineage.iter().enumerate() {
+                for (index, migration) in lineage.iter().enumerate().skip(first_own) {
                     for earlier in &lineage[..index] {
                         graph.add(DependencyEdge {
                             migration: *migration,
@@ -138,7 +145,11 @@ impl DependencyGraph {
                 .iter()
                 .filter_map(|migration| graph.analyses.get(migration).map(|analysis| (migration.as_str(), analysis)))
                 .collect();
-            let detected = infer_dependencies(&ordered);
+            // Every migration has an analysis; counted anyway, so the index
+            // stays right if one had none.
+            let own_analysed =
+                release.migrations.iter().filter(|migration| graph.analyses.contains_key(*migration)).count();
+            let detected = infer_dependencies_from(&ordered, ordered.len() - own_analysed);
             for dependency in detected {
                 let id = |text: &str| catalog.find_migration(text).map(|migration| migration.id);
                 if let (Some(migration), Some(depends_on)) = (id(&dependency.migration), id(&dependency.depends_on)) {
@@ -152,8 +163,14 @@ impl DependencyGraph {
 
     /// The SQL analysis of `migration`; `None` unless the graph was built by
     /// [`DependencyGraph::for_catalog`].
-    pub fn analysis(&self, migration: MigrationId) -> Option<&MigrationAnalysis> {
+    pub(crate) fn analysis(&self, migration: MigrationId) -> Option<&MigrationAnalysis> {
         self.analyses.get(&migration)
+    }
+
+    /// Whether every statement of `migration` was analysed (so its detected
+    /// dependencies are complete); false when it was not analysed at all.
+    pub fn is_fully_analysed(&self, migration: MigrationId) -> bool {
+        self.analysis(migration).is_some_and(MigrationAnalysis::is_complete)
     }
 
     /// Every statement the analysis could not account for, by migration (in
@@ -231,8 +248,8 @@ impl DependencyGraph {
     }
 
     /// The graph of the dependencies declared in the catalog's
-    /// `migration.toml` files. Detected dependencies are added separately.
-    pub fn declared(catalog: &MigrationCatalog) -> Self {
+    /// settings file. Detected dependencies are added separately.
+    pub(crate) fn declared(catalog: &MigrationCatalog) -> Self {
         let mut graph = DependencyGraph::default();
         for migration in catalog.migrations() {
             for dependency in migration.files.depends_on {
@@ -250,7 +267,7 @@ impl DependencyGraph {
 
     /// Add a dependency found in the SQL. A pair already linked keeps one
     /// edge; detected objects are merged into an existing detected edge.
-    pub fn add_detected(&mut self, migration: MigrationId, depends_on: MigrationId, objects: Vec<String>) {
+    pub(crate) fn add_detected(&mut self, migration: MigrationId, depends_on: MigrationId, objects: Vec<String>) {
         let edges = self.edges.entry(migration).or_default();
         if let Some(DependencyEdge { reason: DependencyReason::Detected(known), .. }) = edges
             .iter_mut()
@@ -323,6 +340,32 @@ impl DependencyGraph {
             .collect();
         closure.sort_by_key(|member| (position(&member.migration), member.migration));
         closure
+    }
+
+    /// What each of `migrations` needs and why, then the statements of
+    /// theirs that were not analysed (to review by hand), as text.
+    pub fn describe(&self, migrations: &[MigrationId]) -> String {
+        let mut lines = Vec::new();
+        for migration in migrations {
+            lines.push(migration.to_string());
+            let edges = self.dependencies_of(*migration);
+            if edges.is_empty() {
+                lines.push("  needs nothing".to_owned());
+            }
+            lines.extend(edges.iter().map(|edge| format!("  needs {}: {}", edge.depends_on, edge.reason)));
+        }
+        let unanalysed: Vec<String> = self
+            .unanalysed()
+            .filter(|(migration, _)| migrations.contains(migration))
+            .map(|(migration, statement)| format!("  {migration}/{statement}"))
+            .collect();
+        if unanalysed.is_empty() {
+            lines.push("\nevery statement was analysed".to_owned());
+        } else {
+            lines.push("\nreview by hand (not analysed; declare hidden dependencies in the settings file):".to_owned());
+            lines.extend(unanalysed);
+        }
+        lines.join("\n")
     }
 }
 
@@ -455,10 +498,12 @@ mod tests {
         ];
         MigrationCatalog::build(CatalogDefinition {
             embedded: EmbeddedMigrations {
-                source_directory: "",
+                source: None,
                 migrations: MIGRATIONS,
                 releases: RELEASES,
                 satisfies: &[],
+                released_checksums: None,
+                squashed: &[],
             },
             migration_definitions: &[],
         })
@@ -596,10 +641,12 @@ mod tests {
         ];
         MigrationCatalog::build(CatalogDefinition {
             embedded: EmbeddedMigrations {
-                source_directory: "",
+                source: None,
                 migrations: MIGRATIONS,
                 releases: RELEASES,
                 satisfies: &[],
+                released_checksums: None,
+                squashed: &[],
             },
             migration_definitions: &[],
         })
@@ -624,5 +671,82 @@ mod tests {
                 .undefined_uses(&catalog, MigrationId::new("d2_uses_unknown"))
                 .is_empty()
         );
+    }
+
+    /// Each release's migrations are compared once, not once per line
+    /// through them: the edges must be exactly those of comparing every line
+    /// end's whole lineage, on a tree with patch lines off two releases.
+    #[cfg(feature = "sql-analysis")]
+    #[test]
+    fn detected_edges_are_those_of_every_line_compared_whole() {
+        use crate::sql_analysis::infer_dependencies;
+
+        macro_rules! sql_migration {
+            ($id:literal, $sql:literal) => {
+                EmbeddedMigration {
+                    id: $id,
+                    up: DirectionFiles {
+                        pre: &[SqlFile { file_name: "up.pre.sql", sql: $sql }],
+                        post: &[],
+                        abort: None,
+                    },
+                    down: DirectionFiles::EMPTY,
+                    depends_on: &[],
+                    copy_of: None,
+                }
+            };
+        }
+        static MIGRATIONS: &[EmbeddedMigration] = &[
+            sql_migration!("r1_person", "CREATE TABLE person (rid uuid, name text);"),
+            sql_migration!("r1_order", "CREATE TABLE purchase (rid uuid, person uuid);"),
+            sql_migration!("p1_phone", "ALTER TABLE person ADD COLUMN phone text;"),
+            sql_migration!("p1_use_phone", "UPDATE person SET phone = trim(phone);"),
+            sql_migration!("r2_phone", "ALTER TABLE person ADD COLUMN phone text;"),
+            sql_migration!(
+                "r2_view",
+                "CREATE VIEW person_purchases AS SELECT name FROM person JOIN purchase USING (rid);"
+            ),
+            sql_migration!("q1_drop_view", "DROP VIEW person_purchases;"),
+            sql_migration!("d1_use_view", "SELECT name FROM person_purchases;"),
+            sql_migration!("d2_drop_phone", "ALTER TABLE person DROP COLUMN phone;"),
+        ];
+        static RELEASES: &[ReleaseDefinition] = &[
+            ReleaseDefinition::released("R1", None, &["r1_person", "r1_order"]),
+            ReleaseDefinition::released("R1p1", Some("R1"), &["p1_phone", "p1_use_phone"]),
+            ReleaseDefinition::released("R2", Some("R1"), &["r2_phone", "r2_view"]),
+            ReleaseDefinition::released("R2p1", Some("R2"), &["q1_drop_view"]),
+            ReleaseDefinition::development("R2", &["d1_use_view", "d2_drop_phone"]),
+        ];
+        let catalog = MigrationCatalog::build(CatalogDefinition {
+            embedded: EmbeddedMigrations {
+                source: None,
+                migrations: MIGRATIONS,
+                releases: RELEASES,
+                satisfies: &[],
+                released_checksums: None,
+                squashed: &[],
+            },
+            migration_definitions: &[],
+        })
+        .unwrap();
+        let graph = DependencyGraph::for_catalog(&catalog);
+
+        let tree = catalog.tree();
+        let mut expected = BTreeSet::new();
+        for line_end in tree.releases().iter().filter(|release| release.children.is_empty()) {
+            let lineage = tree.lineage(line_end.name);
+            let ordered: Vec<(&str, &MigrationAnalysis)> =
+                lineage.iter().map(|migration| (migration.as_str(), graph.analysis(*migration).unwrap())).collect();
+            for dependency in infer_dependencies(&ordered) {
+                expected.insert((dependency.migration, dependency.depends_on));
+            }
+        }
+        let detected: BTreeSet<(String, String)> = graph
+            .edges()
+            .filter(|edge| matches!(edge.reason, DependencyReason::Detected(_)))
+            .map(|edge| (edge.migration.as_str().to_owned(), edge.depends_on.as_str().to_owned()))
+            .collect();
+        assert!(expected.len() >= 6, "the tree must have edges on several lines: {expected:?}");
+        assert_eq!(detected, expected);
     }
 }

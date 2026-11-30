@@ -72,7 +72,14 @@ static RELEASED: &[ReleaseDefinition] = &[
 fn catalog(migrations: &'static [EmbeddedMigration], releases: &'static [ReleaseDefinition]) -> Arc<MigrationCatalog> {
     Arc::new(
         MigrationCatalog::build(CatalogDefinition {
-            embedded: EmbeddedMigrations { source_directory: "", migrations, releases, satisfies: &[] },
+            embedded: EmbeddedMigrations {
+                source: None,
+                migrations,
+                releases,
+                satisfies: &[],
+                released_checksums: None,
+                squashed: &[],
+            },
             migration_definitions: DEFINITIONS,
         })
         .unwrap(),
@@ -92,7 +99,7 @@ async fn half_reverted(
     revert_with: &'static [EmbeddedMigration],
 ) -> TestDatabase {
     let database = TestServer::start().await.create_database(name).await;
-    runner(&catalog(ORIGINAL, releases), &database, None).upgrade(Some("development")).await.unwrap();
+    runner(&catalog(ORIGINAL, releases), &database, None).upgrade_to("development").await.unwrap();
     let crash = FaultInjector::fail_at(ADD_COLUMN, Direction::Down, FaultPoint::AfterPrePhase);
     assert!(runner(&catalog(revert_with, releases), &database, Some(crash)).revert(1).await.is_err());
     database
@@ -120,7 +127,7 @@ async fn abort_refuses_changed_released_migrations() {
     let database = half_reverted("state_checksum_released", RELEASED, ORIGINAL).await;
     let refused = runner(&catalog(EDITED, RELEASED), &database, None).abort().await;
     assert!(
-        matches!(&refused, Err(Error::ChangedReleasedMigrations(migrations)) if migrations[0].starts_with("b_add_column")),
+        matches!(&refused, Err(Error::ChangedReleasedMigrations(migrations)) if migrations[0].migration.as_str() == "b_add_column"),
         "{refused:?}"
     );
     // The build it ran with can still abort.
@@ -146,15 +153,17 @@ async fn a_file_with_a_byte_order_mark_runs() {
     let catalog = Arc::new(
         MigrationCatalog::build(CatalogDefinition {
             embedded: EmbeddedMigrations {
-                source_directory: "",
+                source: None,
                 migrations: WITH_BOM,
                 releases: RELEASES,
                 satisfies: &[],
+                released_checksums: None,
+                squashed: &[],
             },
             migration_definitions: &[],
         })
         .unwrap(),
     );
-    runner(&catalog, &database, None).upgrade(None).await.unwrap();
+    runner(&catalog, &database, None).upgrade().await.unwrap();
     assert!(database.has_table("t").await);
 }

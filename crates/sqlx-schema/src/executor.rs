@@ -44,7 +44,7 @@ impl SqlFileError {
 /// (`raw_sql`), so it may contain several statements. A leading UTF-8 byte
 /// order mark (which some Windows editors write) is not sent: PostgreSQL
 /// would reject it as a syntax error.
-pub async fn run_sql_file(connection: &mut PgConnection, file: &SqlFile) -> Result<(), SqlFileError> {
+pub(crate) async fn run_sql_file(connection: &mut PgConnection, file: &SqlFile) -> Result<(), SqlFileError> {
     let sql = file.sql.strip_prefix('\u{feff}').unwrap_or(file.sql);
     if sql.trim().is_empty() {
         return Ok(());
@@ -74,7 +74,7 @@ enum StartingPoint {
 }
 
 /// Runs and aborts directions of a migration.
-pub struct MigrationExecutor {
+pub(crate) struct MigrationExecutor {
     migration: Migration,
     fault_injector: Option<Arc<FaultInjector>>,
 }
@@ -82,7 +82,7 @@ pub struct MigrationExecutor {
 impl MigrationExecutor {
     /// An executor for `migration`; `fault_injector` simulates crashes in
     /// verification and tests (`None` in production).
-    pub fn new(migration: Migration, fault_injector: Option<Arc<FaultInjector>>) -> Self {
+    pub(crate) fn new(migration: Migration, fault_injector: Option<Arc<FaultInjector>>) -> Self {
         MigrationExecutor { migration, fault_injector }
     }
 
@@ -137,12 +137,9 @@ impl MigrationExecutor {
     }
 
     /// Run `direction`, continuing after the last committed phase.
-    pub async fn run(&self, connection: &mut PgConnection, direction: Direction) -> Result<(), Error> {
+    pub(crate) async fn run(&self, connection: &mut PgConnection, direction: Direction) -> Result<(), Error> {
         if direction == Direction::Down && !self.migration.is_reversible() {
-            return Err(Error::refused(format!(
-                "migration {} has no down files and cannot be reverted",
-                self.migration.id
-            )));
+            return Err(Error::NotReversible(self.migration.id));
         }
         let starting_point = self.starting_point(connection, direction).await?;
         let code = self.migration.instantiate_code();
@@ -237,7 +234,7 @@ impl MigrationExecutor {
 
     /// Undo a half-done `direction`, returning the migration to the state before
     /// the direction started. May be run again after an interruption.
-    pub async fn abort(&self, connection: &mut PgConnection, direction: Direction) -> Result<(), Error> {
+    pub(crate) async fn abort(&self, connection: &mut PgConnection, direction: Direction) -> Result<(), Error> {
         let id = self.migration.id;
         if !self.migration.mode(direction).is_abortable() {
             return Err(Error::refused(format!("{id} {direction} is not configured as abortable")));

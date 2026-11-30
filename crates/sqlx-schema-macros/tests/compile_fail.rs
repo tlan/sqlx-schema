@@ -7,84 +7,73 @@
 //!
 //! trybuild compiles the files in its own project directory, which is
 //! therefore the `CARGO_MANIFEST_DIR` the macro resolves paths against. The
-//! migrations directories the tests use are written there first, as
-//! [`Fixture`]s, so they need no path back into this crate (which would
-//! depend on where the target directory is) and can hold layouts git cannot
-//! (such as a stray file).
+//! migration sets the tests use are written there first, as [`Fixture`]s
+//! (each in its own folder, named by the macro's argument), so they need no
+//! path back into this crate (which would depend on where the target
+//! directory is) and can hold layouts git cannot (such as a stray file).
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// A migrations directory written under `fixtures/<name>` in trybuild's
-/// project directory.
+/// A migration set written under `fixtures/<name>` in trybuild's project
+/// directory.
 struct Fixture {
     name: &'static str,
-    /// Files to create, as paths relative to the migrations directory.
+    /// Files to create in the migrations folder, as paths relative to it.
     files: &'static [&'static str],
-    /// Contents of `releases.toml`, or `None` to leave it out.
-    releases: Option<&'static str>,
+    /// Contents of `sqlx-schema.toml`, or `None` to leave it out.
+    settings: Option<&'static str>,
 }
 
-/// A valid `releases.toml` for fixtures whose problem lies elsewhere.
-const ONE_RELEASE: Option<&str> = Some(
-    "[[release]]\nname = \"R1\"\nmigrations = [\"r1_0001_create_person\"]\n[development]\nparent = \"R1\"\nmigrations = []\n",
-);
+/// Valid settings for fixtures whose problem lies elsewhere.
+const ONE_RELEASE: Option<&str> = Some("[releases.R1]\n[development]\nparent = \"R1\"\n");
 
 const FIXTURES: &[Fixture] = &[
     Fixture {
         name: "misnamed_file",
-        files: &["r1_0001_create_person/up.pre.sql", "r1_0001_create_person/up.sql"],
-        releases: ONE_RELEASE,
+        files: &["rel/R1/0001_create_person/up.pre.sql", "rel/R1/0001_create_person/up.sql"],
+        settings: ONE_RELEASE,
     },
     Fixture {
         name: "not_a_directory",
-        files: &["r1_0001_create_person/up.pre.sql", "notes.txt"],
-        releases: ONE_RELEASE,
+        files: &["rel/R1/0001_create_person/up.pre.sql", "notes.txt"],
+        settings: ONE_RELEASE,
     },
-    Fixture { name: "bad_migration_id", files: &["R1-Create-Person/up.pre.sql"], releases: ONE_RELEASE },
+    Fixture { name: "bad_migration_id", files: &["dev/R1-Create-Person/up.pre.sql"], settings: ONE_RELEASE },
     Fixture {
         name: "duplicate_order",
-        files: &["r1_0001_create_person/up.pre.sql", "r1_0001_create_person/up.pre.1.sql"],
-        releases: ONE_RELEASE,
+        files: &["dev/0001_create_person/up.pre.sql", "dev/0001_create_person/up.pre.1.sql"],
+        settings: ONE_RELEASE,
     },
     Fixture {
-        name: "malformed_migration_file",
-        files: &["r1_0001_create_person/up.pre.sql", "r1_0001_create_person/migration.toml"],
-        releases: ONE_RELEASE,
-    },
-    Fixture { name: "missing_releases_file", files: &["r1_0001_create_person/up.pre.sql"], releases: None },
-    Fixture {
-        name: "malformed_releases_file",
-        files: &["r1_0001_create_person/up.pre.sql"],
-        releases: Some("[[release]]\nparent = 1\nmigrations = \"r1_0001_create_person\"\n"),
+        name: "migration_file_not_used",
+        files: &["dev/0001_create_person/up.pre.sql", "dev/0001_create_person/migration.toml"],
+        settings: ONE_RELEASE,
     },
     Fixture {
-        name: "releases_disagree_with_directories",
-        files: &["r1_0001_create_person/up.pre.sql", "r1_0002_unlisted/up.pre.sql"],
-        releases: Some(
-            "[[release]]\nname = \"R1\"\nmigrations = [\"r1_0001_create_person\", \"r1_0003_missing\"]\n\
-             [development]\nparent = \"R1\"\nmigrations = []\n",
-        ),
+        name: "malformed_settings_file",
+        files: &["dev/0001_create_person/up.pre.sql"],
+        settings: Some("naming = \"letters\"\n[releases.R1]\nparent = 1\n[releases.r1]\n"),
+    },
+    Fixture {
+        name: "unknown_release_folder",
+        files: &["rel/R1/0001_create_person/up.pre.sql", "rel/R9/0002_extra/up.pre.sql", "dev/12_short/up.pre.sql"],
+        settings: ONE_RELEASE,
     },
 ];
 
 impl Fixture {
     fn write(&self, fixtures_directory: &Path) {
-        let migrations_directory = fixtures_directory.join(self.name);
+        let set_directory = fixtures_directory.join(self.name);
+        let migrations_directory = set_directory.join("migrations");
         for file in self.files {
             let path = migrations_directory.join(file);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
-            // migration.toml gets a dependency without its required reason.
-            let contents = if file.ends_with("migration.toml") {
-                "[[depends_on]]\nmigration = \"r0_0001_base\"\n"
-            } else {
-                "SELECT 1;\n"
-            };
-            fs::write(&path, contents).unwrap();
+            fs::write(&path, "SELECT 1;\n").unwrap();
         }
-        if let Some(releases) = self.releases {
-            fs::create_dir_all(&migrations_directory).unwrap();
-            fs::write(migrations_directory.join("releases.toml"), releases).unwrap();
+        if let Some(settings) = self.settings {
+            fs::create_dir_all(&set_directory).unwrap();
+            fs::write(set_directory.join("sqlx-schema.toml"), settings).unwrap();
         }
     }
 }
@@ -98,8 +87,11 @@ fn trybuild_project_directory() -> PathBuf {
 
 #[test]
 fn invalid_input_fails_to_compile() {
-    let fixtures_directory = trybuild_project_directory().join("fixtures");
+    let project_directory = trybuild_project_directory();
+    let fixtures_directory = project_directory.join("fixtures");
     let _ = fs::remove_dir_all(&fixtures_directory);
+    // A settings file at the project root would hide the missing-file case.
+    let _ = fs::remove_file(project_directory.join("sqlx-schema.toml"));
     for fixture in FIXTURES {
         fixture.write(&fixtures_directory);
     }

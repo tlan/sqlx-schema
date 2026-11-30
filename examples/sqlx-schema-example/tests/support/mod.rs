@@ -241,12 +241,12 @@ impl TestDatabase {
 
     /// A runner builder for this database and the example's catalog.
     pub fn runner_builder(&self) -> RunnerBuilder {
-        Runner::builder(sqlx_schema_example::catalog(), self.connect_options())
+        Runner::builder(sqlx_schema_example::catalog().unwrap(), self.connect_options())
     }
 
     /// Run the example seed for `release` (as verification does).
     pub async fn seed(&self, release: &str) {
-        let catalog = sqlx_schema_example::catalog();
+        let catalog = sqlx_schema_example::catalog().unwrap();
         let release = catalog.find_release(release).unwrap();
         let mut connection = self.connect().await;
         ExampleVerificationHooks.seed(&mut connection, release).await.unwrap();

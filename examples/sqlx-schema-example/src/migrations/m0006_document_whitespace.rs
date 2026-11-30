@@ -1,4 +1,4 @@
-//! `r2_0003_document_whitespace`: collapse repeated whitespace in document
+//! `0006_document_whitespace`: collapse repeated whitespace in document
 //! bodies.
 //!
 //! `document` rows are sealed with `xmin`, and rewriting a body gives the row
@@ -9,12 +9,21 @@
 //! which `RETURNING xmin` reports and the row keeps after commit.
 
 use sqlx_schema::sqlx::{self, PgConnection};
-use sqlx_schema::{MigrationCode, MigrationCodeResult, MigrationContext, async_trait};
+use sqlx_schema::{Execution, MigrationCode, MigrationCodeResult, MigrationContext, async_trait};
 use uuid::Uuid;
 
 use crate::seal::DocumentSeal;
 
-/// The code of `r2_0003_document_whitespace`.
+/// One transaction with [`DocumentWhitespace`] as its code; it re-seals the
+/// documents it rewrites.
+pub const EXECUTION: Execution = Execution {
+    code: Some(|| Box::new(DocumentWhitespace)),
+    tables_receiving_new_xmin: &["document"],
+    ..Execution::DEFAULT
+};
+
+/// The code of `0006_document_whitespace`.
+#[derive(Debug)]
 pub struct DocumentWhitespace;
 
 impl DocumentWhitespace {

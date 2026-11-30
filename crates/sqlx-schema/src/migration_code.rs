@@ -62,6 +62,7 @@ pub trait MigrationCode: Send + Sync {
 
 /// Where a simulated crash happens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FaultPoint {
     /// Right after the pre phase committed.
     AfterPrePhase,
@@ -161,12 +162,96 @@ pub struct MigrationContext {
     state: DirectionState,
     mode: ExecutionMode,
     fault_injector: Option<Arc<FaultInjector>>,
-    batches_committed: AtomicU64,
+    batches_committed: Arc<AtomicU64>,
+    /// The steps of merged code this context is for, outermost first (a
+    /// merged migration squashed again nests): its checkpoints are kept as
+    /// `{"step": n, "checkpoint": ...}`, one level per step.
+    steps: Vec<usize>,
+}
+
+/// The checkpoint of merged code ([`crate::Steps`]): the step it reached
+/// and that step's own checkpoint.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StepCheckpoint {
+    step: usize,
+    checkpoint: Option<serde_json::Value>,
+}
+
+/// `value` as stored for the scope `steps` (outermost first).
+fn wrap_steps(steps: &[usize], value: serde_json::Value) -> MigrationCodeResult<serde_json::Value> {
+    let mut value = value;
+    for step in steps.iter().rev() {
+        value = serde_json::to_value(StepCheckpoint { step: *step, checkpoint: Some(value) })?;
+    }
+    Ok(value)
+}
+
+/// The checkpoint of scope `steps` in `stored`, or `None` when it holds
+/// another step's.
+fn unwrap_steps(steps: &[usize], stored: serde_json::Value) -> MigrationCodeResult<Option<serde_json::Value>> {
+    let mut value = stored;
+    for step in steps {
+        match serde_json::from_value::<StepCheckpoint>(value)? {
+            StepCheckpoint { step: saved, checkpoint: Some(inner) } if saved == *step => value = inner,
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some(value))
 }
 
 impl MigrationContext {
     pub(crate) fn new(state: DirectionState, mode: ExecutionMode, fault_injector: Option<Arc<FaultInjector>>) -> Self {
-        MigrationContext { state, mode, fault_injector, batches_committed: AtomicU64::new(0) }
+        MigrationContext {
+            state,
+            mode,
+            fault_injector,
+            batches_committed: Arc::new(AtomicU64::new(0)),
+            steps: Vec::new(),
+        }
+    }
+
+    /// The context for step `step` of merged code: the same migration, with
+    /// checkpoints scoped to the step (within this context's own scope).
+    pub(crate) fn for_step(&self, step: usize) -> MigrationContext {
+        let mut steps = self.steps.clone();
+        steps.push(step);
+        MigrationContext {
+            state: self.state,
+            mode: self.mode,
+            fault_injector: self.fault_injector.clone(),
+            batches_committed: self.batches_committed.clone(),
+            steps,
+        }
+    }
+
+    /// The checkpoint stored for this context's scope: the migration's
+    /// checkpoint, unwrapped one level per step while the steps match.
+    async fn scoped_checkpoint(&self, connection: &mut PgConnection) -> MigrationCodeResult<Option<serde_json::Value>> {
+        let record = StateTables::load(connection, self.migration()).await?;
+        match record.and_then(|record| record.checkpoint) {
+            Some(value) => unwrap_steps(&self.steps, value),
+            None => Ok(None),
+        }
+    }
+
+    /// Store `value` as this context's checkpoint, wrapped one level per step.
+    async fn save_scoped(&self, connection: &mut PgConnection, value: serde_json::Value) -> MigrationCodeResult {
+        self.state.save_checkpoint(connection, wrap_steps(&self.steps, value)?).await?;
+        Ok(())
+    }
+
+    /// The step merged code reached in an earlier, interrupted run (0 when
+    /// none).
+    pub(crate) async fn saved_step(&self, connection: &mut PgConnection) -> MigrationCodeResult<usize> {
+        match self.scoped_checkpoint(connection).await? {
+            Some(value) => Ok(serde_json::from_value::<StepCheckpoint>(value)?.step),
+            None => Ok(0),
+        }
+    }
+
+    /// Record that merged code reached step `step` (in the caller's transaction).
+    pub(crate) async fn save_step(&self, connection: &mut PgConnection, step: usize) -> MigrationCodeResult {
+        self.save_scoped(connection, serde_json::to_value(StepCheckpoint { step, checkpoint: None })?).await
     }
 
     /// The migration whose code is running.
@@ -190,8 +275,7 @@ impl MigrationContext {
         &self,
         connection: &mut PgConnection,
     ) -> MigrationCodeResult<Option<T>> {
-        let record = StateTables::load(connection, self.migration()).await?;
-        match record.and_then(|record| record.checkpoint) {
+        match self.scoped_checkpoint(connection).await? {
             Some(value) => Ok(Some(serde_json::from_value(value)?)),
             None => Ok(None),
         }
@@ -204,8 +288,7 @@ impl MigrationContext {
         connection: &mut PgConnection,
         value: &T,
     ) -> MigrationCodeResult {
-        self.state.save_checkpoint(connection, serde_json::to_value(value)?).await?;
-        Ok(())
+        self.save_scoped(connection, serde_json::to_value(value)?).await
     }
 
     /// Report that a batch committed. Returns an error when verification
@@ -216,5 +299,26 @@ impl MigrationContext {
             Some(injector) => injector.after_batch(self.migration(), self.direction(), batch_number).await,
             None => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn checkpoints_of_nested_steps_keep_every_level() {
+        // Merged code squashed again: step 1 of the outer code is merged
+        // code too, which is in its step 2, whose own code saved a checkpoint.
+        let stored = wrap_steps(&[1, 2], json!({"row": 7})).unwrap();
+        assert_eq!(stored, json!({"step": 1, "checkpoint": {"step": 2, "checkpoint": {"row": 7}}}));
+        assert_eq!(unwrap_steps(&[1, 2], stored.clone()).unwrap(), Some(json!({"row": 7})));
+        // The outer steps see where the inner merged code is, not its code's checkpoint.
+        assert_eq!(unwrap_steps(&[1], stored.clone()).unwrap(), Some(json!({"step": 2, "checkpoint": {"row": 7}})));
+        assert_eq!(unwrap_steps(&[1, 3], stored.clone()).unwrap(), None, "another inner step's checkpoint");
+        assert_eq!(unwrap_steps(&[0], stored.clone()).unwrap(), None, "another outer step's checkpoint");
+        assert_eq!(unwrap_steps(&[], stored.clone()).unwrap(), Some(stored));
     }
 }

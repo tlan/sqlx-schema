@@ -1,4 +1,4 @@
-//! `r2_0002_normalize_names`: rewrite name casing in place ("aDA" -> "Ada")
+//! `0005_normalize_names`: rewrite name casing in place ("aDA" -> "Ada")
 //! and fill `display_name`.
 //!
 //! Rewriting in place loses the original values, so before each row is
@@ -9,7 +9,7 @@
 //! in up.post, the point of no return.
 
 use sqlx_schema::sqlx::{self, Connection, PgConnection};
-use sqlx_schema::{MigrationCode, MigrationCodeResult, MigrationContext, async_trait};
+use sqlx_schema::{Execution, ExecutionMode, MigrationCode, MigrationCodeResult, MigrationContext, async_trait};
 use uuid::Uuid;
 
 const BATCH_SIZE: i64 = 1000;
@@ -36,7 +36,15 @@ pub fn title_case(name: &str) -> String {
     result
 }
 
-/// The code of `r2_0002_normalize_names`.
+/// Phased, resumable and abortable, with [`NormalizeNames`] as its code.
+pub const EXECUTION: Execution = Execution {
+    up: ExecutionMode::Phased { resumable: true, abortable: true },
+    code: Some(|| Box::new(NormalizeNames)),
+    ..Execution::DEFAULT
+};
+
+/// The code of `0005_normalize_names`.
+#[derive(Debug)]
 pub struct NormalizeNames;
 
 impl NormalizeNames {

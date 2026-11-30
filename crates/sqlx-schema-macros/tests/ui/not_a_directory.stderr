@@ -1,5 +1,5 @@
-error: migrations directory has problems:
-         - `notes.txt` is not a directory; each migration is a directory
+error: the migrations have problems:
+         - fixtures/not_a_directory/migrations/notes.txt does not belong in the migrations folder, which holds only `rel/`, `dev/` and `proposals/`
 
  --> tests/ui/not_a_directory.rs:2:24
   |

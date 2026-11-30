@@ -1,5 +1,5 @@
-error: migrations directory has problems:
-         - migration r1_0001_create_person: invalid migration file name `up.sql`: second part must be `pre`, `post` or `abort` (expected up|down.pre|post[.<number>].sql or up|down.abort.sql)
+error: the migrations have problems:
+         - migration 0001_create_person: invalid migration file name `up.sql`: second part must be `pre`, `post` or `abort` (expected up|down.pre|post[.<number>].sql or up|down.abort.sql)
 
  --> tests/ui/misnamed_file.rs:2:24
   |

@@ -1,6 +1,6 @@
-//! Helpers for squash tests: a scratch copy of the example's migrations
-//! directory (so `squash accept` never changes the checked-in example) and
-//! a catalog built at run time from such a directory (to check what accept
+//! Helpers for squash and release tests: a scratch copy of the example's
+//! migration set (so `squash accept` never changes the checked-in example)
+//! and a catalog built at run time from such a copy (to check what accept
 //! wrote).
 
 #![allow(dead_code)]
@@ -8,48 +8,81 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use sqlx_schema::layout::{LoadedDirectionFiles, LoadedSqlFile, ReleasesFile, scan_migrations_directory};
+use sqlx_schema::layout::{LoadedDirectionFiles, LoadedSqlFile, MigrationsLayout, ReplacedMigrations};
 use sqlx_schema::{
-    CatalogDefinition, DeclaredDependency, DirectionFiles, EmbeddedMigration, EmbeddedMigrations, MigrationCatalog,
-    ReleaseDefinition, Satisfies, SqlFile,
+    CatalogDefinition, DeclaredDependency, DirectionFiles, EmbeddedMigration, EmbeddedMigrations, EmbeddedSource,
+    MigrationCatalog, ReleaseDefinition, ReleasedChecksum, ReplacedSet, Satisfies, SqlFile, Squashed,
 };
 use sqlx_schema_example::{EMBEDDED_MIGRATIONS, MIGRATION_DEFINITIONS};
 
-/// A copy of the example's migrations directory under the test target
-/// directory, recreated by [`MigrationsCopy::new`].
+/// A copy of the example's migration set (its settings file and migrations
+/// folder) under the test target directory, recreated by
+/// [`MigrationsCopy::new`].
 pub struct MigrationsCopy {
-    path: PathBuf,
+    layout: MigrationsLayout,
 }
 
 impl MigrationsCopy {
-    /// Copy the example's migrations to `<target>/tmp/<name>/migrations`.
+    /// Copy the example's migration set and its code (`src/migrations/`) to `<target>/tmp/<name>/`.
     pub fn new(name: &str) -> MigrationsCopy {
         let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
         let _ = fs::remove_dir_all(&root);
-        let path = root.join("migrations");
-        copy_directory(Path::new(EMBEDDED_MIGRATIONS.source_directory), &path);
-        MigrationsCopy { path }
+        let source = EMBEDDED_MIGRATIONS.source.expect("embed_migrations! records where the files are").layout();
+        let layout = source.in_directory(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::copy(source.settings_path(), layout.settings_path()).unwrap();
+        copy_directory(&source.migrations_path(), &layout.migrations_path());
+        // The migrations' code, which the source check compares too.
+        let code = |crate_directory: &Path| crate_directory.join("src").join("migrations");
+        copy_directory(&code(&source.crate_directory), &code(&layout.crate_directory));
+        MigrationsCopy { layout }
     }
 
-    /// The copied migrations directory.
+    /// The copy's crate directory (holding the settings file and the migrations folder).
     pub fn path(&self) -> &Path {
-        &self.path
+        &self.layout.crate_directory
     }
 
-    /// The directory as a command-line argument.
+    /// The copy's layout.
+    pub fn layout(&self) -> &MigrationsLayout {
+        &self.layout
+    }
+
+    /// The copy's crate directory as a command-line argument (`--source-directory`).
     pub fn argument(&self) -> &str {
-        self.path.to_str().expect("the target directory path is UTF-8")
+        self.path().to_str().expect("the target directory path is UTF-8")
     }
 
-    /// The text of the copy's `releases.toml`.
-    pub fn releases_text(&self) -> String {
-        fs::read_to_string(self.path.join("releases.toml")).unwrap()
+    /// The text of the copy's settings file.
+    pub fn settings_text(&self) -> String {
+        fs::read_to_string(self.layout.settings_path()).unwrap()
+    }
+
+    /// The folder of release `name`'s migrations in the copy.
+    pub fn release_folder(&self, name: &str) -> PathBuf {
+        self.layout.release_path(name)
+    }
+
+    /// The development folder of the copy.
+    pub fn development_folder(&self) -> PathBuf {
+        self.layout.development_path()
+    }
+
+    /// The proposals folder of the copy.
+    pub fn proposals_folder(&self) -> PathBuf {
+        self.layout.proposals_path()
     }
 
     /// The catalog the example would have if it were built from this copy
     /// now, with the example's migration definitions.
     pub fn catalog(&self) -> MigrationCatalog {
-        catalog_from_directory(&self.path)
+        catalog_from_directory(self.path(), &[])
+    }
+
+    /// Like [`MigrationsCopy::catalog`], with `extra` definitions too (e.g.
+    /// of migrations a squash merged, whose code file is not compiled).
+    pub fn catalog_with(&self, extra: &[sqlx_schema::MigrationDefinition]) -> MigrationCatalog {
+        catalog_from_directory(self.path(), extra)
     }
 }
 
@@ -66,9 +99,10 @@ fn copy_directory(source: &Path, target: &Path) {
     }
 }
 
-/// What `embed_migrations!` would produce for `directory`, built at run
-/// time. Strings are leaked to `'static`, which is fine in a test.
-fn catalog_from_directory(directory: &Path) -> MigrationCatalog {
+/// What `embed_migrations!` would produce for the migration set in
+/// `crate_directory`, built at run time. Strings are leaked to `'static`,
+/// which is fine in a test.
+fn catalog_from_directory(crate_directory: &Path, extra: &[sqlx_schema::MigrationDefinition]) -> MigrationCatalog {
     let leak = |text: &str| -> &'static str { Box::leak(text.to_owned().into_boxed_str()) };
     let leak_file = |file: &LoadedSqlFile| SqlFile { file_name: leak(&file.file_name), sql: leak(&file.sql) };
     let leak_direction = |files: &LoadedDirectionFiles| DirectionFiles {
@@ -76,18 +110,20 @@ fn catalog_from_directory(directory: &Path) -> MigrationCatalog {
         post: Box::leak(files.post.iter().map(leak_file).collect::<Vec<_>>().into_boxed_slice()),
         abort: files.abort.as_ref().map(leak_file),
     };
-    let migrations: Vec<EmbeddedMigration> = scan_migrations_directory(directory)
-        .unwrap()
-        .iter()
-        .map(|scanned| {
+    let (layout, settings) = MigrationsLayout::locate(crate_directory).unwrap();
+    let tree = layout.scan(&settings).unwrap();
+    let migrations: Vec<EmbeddedMigration> = tree
+        .migrations()
+        .map(|(_, scanned)| {
             let loaded = scanned.load().unwrap();
+            let id = loaded.migration_id.as_str();
             EmbeddedMigration {
-                id: leak(&loaded.migration_id),
+                id: leak(id),
                 up: leak_direction(&loaded.up),
                 down: leak_direction(&loaded.down),
                 depends_on: Box::leak(
-                    loaded
-                        .depends_on
+                    settings
+                        .dependencies_of(id)
                         .iter()
                         .map(|dependency| DeclaredDependency {
                             migration: leak(&dependency.migration),
@@ -96,29 +132,31 @@ fn catalog_from_directory(directory: &Path) -> MigrationCatalog {
                         .collect::<Vec<_>>()
                         .into_boxed_slice(),
                 ),
-                copy_of: loaded.copy_of.as_deref().map(leak),
+                copy_of: settings.original_of(id).map(leak),
             }
         })
         .collect();
 
-    let releases_file = ReleasesFile::read(&directory.join("releases.toml")).unwrap();
-    let leak_ids = |ids: &[String]| -> &'static [&'static str] {
-        Box::leak(ids.iter().map(|id| leak(id)).collect::<Vec<_>>().into_boxed_slice())
+    let leak_ids = |ids: Vec<&str>| -> &'static [&'static str] {
+        Box::leak(ids.into_iter().map(leak).collect::<Vec<_>>().into_boxed_slice())
     };
-    let mut releases: Vec<ReleaseDefinition> = releases_file
+    let mut releases: Vec<ReleaseDefinition> = settings
         .releases
         .iter()
-        .map(|release| {
+        .zip(&tree.releases)
+        .map(|(release, folder)| {
             ReleaseDefinition::released(
                 leak(&release.name),
                 release.parent.as_deref().map(leak),
-                leak_ids(&release.migrations),
+                leak_ids(folder.migrations.iter().map(|migration| migration.migration_id.as_str()).collect()),
             )
         })
         .collect();
-    let development = &releases_file.development;
-    releases.push(ReleaseDefinition::development(leak(&development.parent), leak_ids(&development.migrations)));
-    let satisfies: Vec<Satisfies> = releases_file
+    releases.push(ReleaseDefinition::development(
+        leak(settings.development_parent.as_deref().unwrap_or_default()),
+        leak_ids(tree.development.iter().map(|migration| migration.migration_id.as_str()).collect()),
+    ));
+    let satisfies: Vec<Satisfies> = settings
         .satisfies
         .iter()
         .map(|entry| Satisfies {
@@ -127,14 +165,59 @@ fn catalog_from_directory(directory: &Path) -> MigrationCatalog {
         })
         .collect();
 
+    // As embed_migrations! does: the catalog then checks every recorded
+    // checksum, also the ones accept just wrote.
+    let checksums: Vec<ReleasedChecksum> = settings
+        .checksums()
+        .map(|entry| ReleasedChecksum { migration: leak(&entry.migration), checksum: leak(&entry.checksum) })
+        .collect();
+
+    let squashed: Vec<Squashed> = settings
+        .squashed
+        .iter()
+        .map(|record| Squashed {
+            migration: leak(&record.migration),
+            replaced: match &record.replaced {
+                ReplacedMigrations::Hash(hash) => ReplacedSet::Hash(leak(hash)),
+                ReplacedMigrations::Migrations(entries) => ReplacedSet::Migrations(Box::leak(
+                    entries
+                        .iter()
+                        .map(|entry| ReleasedChecksum {
+                            migration: leak(&entry.migration),
+                            checksum: leak(&entry.checksum),
+                        })
+                        .collect::<Vec<_>>()
+                        .into_boxed_slice(),
+                )),
+            },
+            squash: record.squash.as_deref().map(leak),
+            checksum: record.checksum.as_deref().map(leak),
+        })
+        .collect();
+
     MigrationCatalog::build(CatalogDefinition {
         embedded: EmbeddedMigrations {
-            source_directory: leak(directory.to_str().unwrap()),
+            // The copy's files, so commands run with this catalog change the copy.
+            source: EMBEDDED_MIGRATIONS
+                .source
+                .map(|source| EmbeddedSource { crate_directory: leak(crate_directory.to_str().unwrap()), ..source }),
             migrations: Box::leak(migrations.into_boxed_slice()),
             releases: Box::leak(releases.into_boxed_slice()),
             satisfies: Box::leak(satisfies.into_boxed_slice()),
+            released_checksums: Some(Box::leak(checksums.into_boxed_slice())),
+            squashed: Box::leak(squashed.into_boxed_slice()),
         },
-        migration_definitions: MIGRATION_DEFINITIONS,
+        // Definitions of migrations the copy no longer has (retired) are dropped,
+        // as their code files would be.
+        migration_definitions: Box::leak(
+            MIGRATION_DEFINITIONS
+                .iter()
+                .chain(extra)
+                .filter(|definition| tree.find(definition.id).is_some())
+                .copied()
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        ),
     })
     .unwrap()
 }

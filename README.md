@@ -10,9 +10,10 @@ are refused with a clear message).
 
 | Crate | Path | Purpose |
 |---|---|---|
-| `sqlx-schema` | `crates/sqlx-schema` | The engine: catalog, planning, runner, verification, squash, CLI. |
-| `sqlx-schema-macros` | `crates/sqlx-schema-macros` | `embed_migrations!`, re-exported by `sqlx-schema` (procedural macros need their own crate). |
-| `sqlx-schema-layout` | `crates/sqlx-schema-layout` | The on-disk layout (migration directories, `releases.toml`, `migration.toml`), shared by the macro and the runtime; re-exported as `sqlx_schema::layout`. |
+| `sqlx-schema` | `crates/sqlx-schema` | The engine: catalog, planning, runner, verification, squash, and an optional ready-made CLI. |
+| `sqlx-schema-macros` | `crates/sqlx-schema-macros` | `catalog!` and `embed_migrations!`, re-exported by `sqlx-schema` (procedural macros need their own crate). |
+| `sqlx-schema-layout` | `crates/sqlx-schema-layout` | The on-disk layout (the settings file `sqlx-schema.toml`, the `rel/` and `dev/` migration folders, naming schemes, scaffolding, the project file), shared by the macros, the runtime and the command; re-exported as `sqlx_schema::layout`. |
+| `sqlx-schema-cli` | `crates/sqlx-schema-cli` | The `sqlx-schema` command: `init`, `new`, `releases` and `layout` from the files alone, every other command through the project's own development binary. |
 | `sqlx-schema-example` | `examples/sqlx-schema-example` | A complete example application with tests. Copy its layout. |
 
 `DESIGN.md` explains the decisions and the measured PostgreSQL facts they
@@ -20,15 +21,18 @@ rest on (`xmin`, savepoints, multi-statement SQL).
 
 ## Concepts
 
-**Migration**: a directory of SQL files plus optional Rust code.
+**Migration**: a directory of SQL files plus optional Rust code. Its name is
+its id, which never changes: `<prefix>_<description>`, where the prefix is a
+number (`0004_split_name`, the default) or a UTC timestamp
+`YYYYMMDDHHmmSS` (`20261129143005_split_name`), as the project's settings
+choose. The prefix orders the migrations of a folder.
 
 ```text
-migrations/r2_0001_split_name/
+migrations/rel/R2/0004_split_name/
   up.pre.sql        pre phase (more files: up.pre.2.sql, up.pre.3.sql, ...)
   up.post.sql       post phase (optional)
   up.abort.sql      undoes up.pre when a half-done migration is aborted (optional)
   down.pre.sql      the same for the down direction (optional)
-  migration.toml    dependencies the SQL does not show (optional, see below)
 ```
 
 Anything else in a migration directory is a compile error, so a misnamed
@@ -48,9 +52,12 @@ Each direction runs in one of two modes:
   from its checkpoint) or **aborted** (the code's `abort` step and
   `up.abort.sql` return to the state before the migration).
 
-**Release**: a parent release plus the migrations it adds. A release's lineage is
-the migrations of every release from the root down to it. Patch branches are
-siblings in the tree, and `development` holds unreleased migrations:
+**Release**: a parent release plus the migrations it adds (the folder
+`migrations/rel/<release>/`). Release names are free-form (`R2`, `1.4.0`,
+`2026.11`), as long as they work as folder names everywhere. A release's
+lineage is the migrations of every release from the root down to it. Patch
+branches are siblings in the tree, and `development` (the folder
+`migrations/dev/`) holds unreleased migrations:
 
 ```text
 R1 ── R1p1 ── R1p2 ─┬── R1p3
@@ -60,18 +67,19 @@ R1 ── R1p1 ── R1p2 ─┬── R1p3
 **Dependencies**: a migration needs only the migrations it actually builds
 on, not every one with a lower number. Dependencies the SQL does not show,
 typically because the migration's Rust code reads what another migration
-wrote, are declared in its `migration.toml`, with a reason:
+wrote, are declared in the settings file, with a reason:
 
 ```toml
-[[depends_on]]
-migration = "r2_0001_split_name"
-reason = "the code reads person.first_name and last_name, which r2_0001 fills"
+[dependencies]
+0005_normalize_names = [
+    { on = "0004_split_name", reason = "the code reads person.first_name and last_name, which 0004 fills" },
+]
 ```
 
 A dependency must run earlier on the same release line; the catalog refuses
-anything else. A backport copy made by `release propose` also records
-`copy_of = "<original>"` there, and runs with the original's
-`MigrationDefinition` unless it has its own. Dependencies visible in the SQL are found by analysing it
+anything else. A backport copy made by `release accept` is recorded in the
+settings file's `[copies]` (`<copy> = "<original>"`) and runs with the
+original's code file (`EXECUTION`) unless it has its own. Dependencies visible in the SQL are found by analysing it
 with PostgreSQL's own parser (`pg_query`), without a database: a migration
 that uses or changes a table, column, index, type, ... depends on the
 earlier migrations that created or changed it. Statements the analysis
@@ -81,11 +89,12 @@ listed for review by hand; `dependencies` shows the whole graph.
 The analysis sees which objects migrations create and use, not what data
 they leave behind: a backfill `UPDATE` followed by `ALTER COLUMN ... SET NOT
 NULL` in a later migration looks independent. Declare such dependencies in
-the later migration's `migration.toml`.
+`[dependencies]`.
 
 **Satisfies**: links a backported fix to its forward-port on another line, so
-it never runs twice. With `r1p3_fix` satisfying `r2p1_fix`, a database at
-R1p3 upgrades to R3 with R2's migrations and R3's migrations but skips `r2p1_fix`.
+it never runs twice. In the example, `0007_lowercase_email` (released in R1p3)
+satisfies `0008_lowercase_email` (R2p1), so a database at R1p3 upgrades to R3
+with R2's migrations and R3's migrations but skips `0008_lowercase_email`.
 
 The upgrade plan is the target's lineage minus the migrations already applied or
 satisfied, in lineage order. The tool refuses when a database is on another
@@ -93,65 +102,239 @@ line that the target does not cover (e.g. R1p3, released after R2, cannot go
 to R2; it needs R2p1), and `releases`/`verify` report releases left without a
 way to the newest release (a missing forward-port).
 
-## Using it in an application
+## Getting started
 
-Applications depend on `sqlx-schema` only.
+```sh
+cargo install sqlx-schema-cli            # the `sqlx-schema` command
+cargo new --lib crates/app-schema        # a library crate for the migrations
+cd crates/app-schema
+sqlx-schema init --first create_person   # settings, folders, catalog, development binary, dependencies
+sqlx-schema new add_phone                # migrations/dev/0002_add_phone/ (the next number, or the time)
+sqlx-schema new split_name --code        # ... and src/migrations/m0003_split_name.rs
+sqlx-schema release cut 1.0 --scratch-server postgres://user@localhost/postgres
+                                         # verify, then dev/ becomes rel/1.0/
+```
+
+`init` adds `sqlx-schema` without TLS. To reach a database over a network,
+turn on its `tls` feature (`sqlx-schema = { version = "...", features =
+["tls"] }`), and on every crate that connects (see Features).
+
+The `sqlx-schema` command:
+
+```text
+sqlx-schema init [--naming sequence|timestamp] [--first DESCRIPTION] [--name SET]
+sqlx-schema new DESCRIPTION [--code]
+sqlx-schema releases                     the releases and their migrations, from the files
+sqlx-schema layout                       check the settings file and the folders
+sqlx-schema <any other command>          run in the set's binary: release cut, squash, verify, status, upgrade, ...
+options: --set NAME (a set of the project file), --crate DIR (a set's crate directory)
+```
+
+Verification needs scratch databases: `--scratch-server URL`, a server
+where a role may create databases (a local development PostgreSQL will do).
+`sqlx-schema releases` reads the
+files; the binary's own `releases` (`cargo run --bin migrations -- releases`)
+also lists the possible upgrades.
+
+`init` and `new` work from the files alone, so they work when the crate does
+not build. Every other command (`release`, `squash`, `verify`, `status`,
+`upgrade`, ...) runs in the set's development binary (`cargo run --bin
+migrations`, as `migrations_binary` in the settings file names it), which has
+the migrations' Rust code. A project with several databases has one
+migration set (crate) per database; `init` lists each in the project file
+`.sqlx-schema.toml` at the workspace root, and `--set NAME` picks one.
+Without `--set`, the crate you are in is used when it is a migration set,
+else the project file's `default`. Files are looked for up to the repository
+root (the directory with `.git`) only, `crate` paths must stay inside the
+project, and on Unix a project or settings file in a directory anyone can
+write to (such as `/tmp`), or writable by everyone, is refused: it could
+make the command run someone else's code.
 
 ```toml
-# migrations/releases.toml: the release tree, in release order
-[[release]]
-name = "R1"
-migrations = ["r1_0001_create_person"]
+# .sqlx-schema.toml
+default = "app"
 
-[[release]]
-name = "R2"
-parent = "R1"
-migrations = ["r2_0001_split_name"]
+[sets.app]
+crate = "crates/app-schema"
 
-[development]          # unreleased work on top of the main head
-parent = "R2"
-migrations = []
-
-# [[satisfies]]        # a backported fix and its forward-port
-# applied_migration = "r1p1_0001_fix"
-# makes_unnecessary = "r2p1_0001_fix"
+[sets.audit]
+crate = "crates/audit-schema"
 ```
+
+## Moving from 0.1
+
+0.2 cannot read a 0.1 migration set: `releases.toml` and freely named
+migration folders are gone, and a migration id must now start with a number
+or a timestamp. There is no converter. Instead the history up to the newest
+release becomes one 0.2 release, and each database is stamped onto it.
+`stamp` compares the database's schema with a fresh build of that release
+before it changes anything.
+
+1. With the 0.1 build, upgrade every database to the newest release, and
+   finish (`resume`) or `abort` any half-done migration. All databases must
+   be at that release.
+2. In the migrations crate, remove `embed_migrations!`, `releases.toml`, the
+   `MigrationDefinition` list and your own `catalog()`. `catalog!()`
+   generates `EMBEDDED_MIGRATIONS`, `MIGRATION_DEFINITIONS`,
+   `CATALOG_DEFINITION` and `catalog()`, so names of your own that clash must
+   go too. Then run `sqlx-schema init`.
+3. For each migration of the newest release's line, in the order it ran, run
+   `sqlx-schema new <description>` (add `--code` if it has Rust code or a
+   mode other than one transaction) and copy its SQL files into the new
+   folder. Move its code and its `MigrationDefinition` settings (modes,
+   `tables_receiving_new_xmin`) into `EXECUTION` in
+   `src/migrations/m<id>.rs`. Move the dependencies from `migration.toml` to
+   `[dependencies]` in `sqlx-schema.toml`. Migrations of other lines,
+   including the originals of backports, are not needed.
+4. `sqlx-schema release cut <name> --scratch-server <url>` verifies the
+   migrations and makes them the release `<name>`.
+5. For each database, run `sqlx-schema stamp --as <name> --scratch-server
+   <url>` with `DATABASE_URL` set to it. A database whose
+   schema differs from the fresh build is refused and left unchanged.
+   Otherwise its recorded state is replaced by the release's migrations;
+   the event log keeps the 0.1 history. From then on `upgrade` works as
+   usual.
+
+The state tables keep their columns. 0.2 names them `public.migration_state`
+and `public.migration_event_log`. If 0.1 created them in another schema of
+the search path, the commands refuse and say how to move them (`ALTER TABLE
+... SET SCHEMA public`). Turn on the `tls` feature if the database is reached
+over a network; 0.1 had no TLS.
+
+## Using it in an application
+
+Applications depend on `sqlx-schema` only. A migration set lives in a crate
+(typically a library the controller and the servers share):
+
+```text
+my-schema/
+  Cargo.toml
+  sqlx-schema.toml        the settings and the release tree
+  migrations/
+    rel/R1/0001_create_person/
+    rel/R2/0004_split_name/
+    dev/0010_add_phone/   unreleased
+  src/lib.rs
+```
+
+```toml
+# sqlx-schema.toml
+naming = "sequence"       # or "timestamp"
+migrations_binary = "migrations"  # the binary the `sqlx-schema` command runs
+# released_folder = "rel" # the folder names, if you want others
+# development_folder = "dev"
+
+# Releases in the order they were released, each with the checksum of every
+# migration it added, recorded when it was cut.
+[releases.R1]
+[releases.R1.checksums]
+0001_create_person = "75f56433…"   # 64 hex digits
+
+[releases.R2]
+parent = "R1"
+[releases.R2.checksums]
+0004_split_name = "4441fafa…"
+
+[development]             # what migrations/dev/ builds on: the main head
+parent = "R2"
+
+# [dependencies]          # what the SQL does not show (see above)
+# [satisfies]             # a forward-port and the fix that makes it unnecessary:
+# 0008_lowercase_email = "0007_lowercase_email"
+# [copies]                # backport copies and their originals (written by release accept)
+# 0012_add_phone = "0010_add_phone"
+# [squashed]              # what squashed and baseline migrations replaced (written by squash and retire)
+# 0010_squashed = { replaced = { 0010_add_phone = "…", 0011_phone_index = "…" }, squash = "…" }
+# (a record whose migration a later squash replaced too keeps its `checksum = "…"` and names that
+#  squash, `squashed_into = "…"`; it goes once no record left leads on from it, e.g. after retire)
+# 0001_baseline = { hash = "…" }
+```
+
+The settings file and the migrations folder may have other names or places,
+set in the crate's `Cargo.toml`:
+
+```toml
+[package.metadata.sqlx-schema]
+settings = "db/schema.toml"
+migrations = "db/migrations"
+```
+
+Moving a migration between folders keeps its id, so a database that ran it
+in development (a lab, say) is simply at the release once it is cut.
+`release cut` and `release accept` record the checksums of the release they
+cut. Building the catalog (at every start, and in every test that builds it)
+compares them with the released migrations and refuses a migration whose
+files or execution mode changed since its release, so an edited released
+migration never reaches a database: not one that ran it (which would refuse
+anyway), and not a fresh one (which would otherwise run the edited SQL without
+complaint). Change a released migration through a new migration. A released
+migration without a recorded checksum is refused too, and the error lists the
+lines to add. The check runs when the catalog is built rather than at compile
+time because execution modes are Rust code the macro cannot see.
 
 ```rust
 // src/lib.rs
-// Every directory under `migrations/` (next to Cargo.toml) and releases.toml,
-// embedded at compile time. A misnamed SQL file, a migration missing from
-// releases.toml, or a listed migration without a directory is a compile error.
-pub static EMBEDDED_MIGRATIONS: EmbeddedMigrations = sqlx_schema::embed_migrations!("migrations");
-
-// How migrations run, where it differs from the default (single transaction, no code).
-pub static MIGRATION_DEFINITIONS: &[MigrationDefinition] = &[MigrationDefinition {
-    up: ExecutionMode::Phased { resumable: true, abortable: true },
-    code: Some(|| Box::new(SplitName)),
-    ..MigrationDefinition::defaults("r2_0001_split_name")
-}];
-
-pub fn catalog() -> Arc<MigrationCatalog> {
-    /* MigrationCatalog::build(CatalogDefinition { embedded: EMBEDDED_MIGRATIONS,
-       migration_definitions: MIGRATION_DEFINITIONS }) once */
-}
+// The settings file, every migration under `migrations/` and the code files in
+// src/migrations/, embedded at compile time; defines EMBEDDED_MIGRATIONS,
+// MIGRATION_DEFINITIONS, CATALOG_DEFINITION and catalog(), which returns the
+// catalog (built once) or its CatalogError. A misnamed SQL file, an id that does not follow the naming
+// scheme, a release folder the settings file does not know, or a code file
+// without its migration is a compile error. (`catalog!("db")` reads a set in
+// another folder of the crate.)
+sqlx_schema::catalog!();
+pub mod migrations;
 ```
 
 ```rust
-// build.rs: edits of existing SQL files and releases.toml trigger a rebuild
-// on their own; this makes Cargo also rebuild when a file is added.
+// src/migrations/mod.rs: one module per migration with Rust code, named m<id>
+pub mod m0004_split_name;
+
+// src/migrations/m0004_split_name.rs: how 0004_split_name runs, and its code.
+// Migrations without a code file run in one transaction without code.
+pub const EXECUTION: Execution = Execution {
+    up: ExecutionMode::Phased { resumable: true, abortable: true },
+    code: Some(|| Box::new(SplitName)),
+    ..Execution::DEFAULT // down: SingleTransaction, tables_receiving_new_xmin: &[]
+};
+pub struct SplitName;
+#[async_trait]
+impl MigrationCode for SplitName { /* up, down, abort */ }
+```
+
+The code file is part of the migration's checksum, like its SQL: once the
+migration is released, its code file must not change, not even its
+formatting (keep it out of `cargo fmt` runs that touch other files, or
+format it before the release). Helpers it calls from elsewhere in the crate
+are not covered; keep those stable for released migrations.
+(`embed_migrations!()` embeds only the migration set, for programs that list
+their `MigrationDefinition`s by hand.)
+
+```rust
+// build.rs: edits of existing files trigger a rebuild on their own; this
+// makes Cargo also rebuild when a migration is added.
 fn main() {
     println!("cargo:rerun-if-changed=migrations");
 }
 ```
 
 ```rust
-// src/bin/migrations.rs
+// src/bin/migrations.rs: the project's development and operations command line
+// (see Deploying for how programs use the library and the CLI)
 #[tokio::main]
 async fn main() -> ExitCode {
-    sqlx_schema::cli::run_command_line(my_migrations::catalog(), Arc::new(MyVerificationHooks)).await
+    let catalog = match my_migrations::catalog() {
+        Ok(catalog) => catalog,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    MigrationCli::new(catalog).development_commands(Arc::new(MyVerificationHooks)).run().await
 }
 ```
+
+Call `catalog()` in a unit test too, so an invalid catalog fails the tests
+before anything ships.
 
 Migration code implements `MigrationCode` (`up`, `down`, `abort`). In phased mode it
 commits in batches, saves a checkpoint in each batch's transaction
@@ -174,14 +357,93 @@ let runner = Runner::builder(catalog.clone(), PgConnectOptions::from_str(&databa
     .disconnect_other_sessions(true)              // default false: refuse while others are connected
     .build()?;
 
-let status = runner.status().await?;              // release, applied and half-done migrations
-let plan = runner.plan(Some("R3")).await?;        // what an upgrade would run (None: newest release)
-let outcome = runner.upgrade(None).await?;        // also: revert(n), resume(), abort()
+let status = runner.status().await?;                 // release, applied and half-done migrations, advice
+let plan = runner.plan().await?;                     // what upgrade() would run (to the build's target release)
+let outcome = runner.upgrade().await?;               // or upgrade_to("R3"); also revert(n), resume(), abort()
+let down = runner.plan_downgrade_to("R2").await?;    // what downgrade_to("R2") would revert
+let outcome = runner.downgrade_to("R2").await?;
+println!("{status}\n{plan}\n{down}\n{outcome}");
 ```
 
-Other setters: `administration_database` (where the run lock lives, default
-`postgres`), `fault_injector` (simulated crashes, for tests), and `options` to
-pass a whole `RunnerOptions`.
+The results print themselves (`Display`; a `RunOutcome` says what it did,
+e.g. `reverted: ...`, from its `Operation`), so an
+admin page, an HTTP endpoint or your own command line can show them without
+the bundled CLI.
+
+`downgrade_to` reverts, newest first, every applied migration that is not part
+of the target release. It refuses before reverting anything when one of them
+has no down files, when the database does not have all of the target's
+migrations (that would be an upgrade or a move to another release line), when
+a migration to revert stands in for one of the target's (a backported fix,
+`satisfies`), or when one to revert ran before one that stays.
+
+Other setters: `target_release` (the release this build expects when a command
+names none; by default everything the build contains: its development
+migrations when it has any, otherwise its newest release, so main and lab
+builds run development and a release branch, whose `dev/` is empty, runs its
+release; set it only to build an older release on purpose), and `options` to pass a whole `RunnerOptions` (it replaces
+every option, so call it before the other setters). A `Runner`'s `Debug`
+output never shows the password.
+
+Errors say what to do, and applications can match on them:
+
+- `Error::NotReady` lists the pending migrations (and the warnings);
+  `Error::RunInProgress` means another process is migrating right now (the
+  status shows `running:`); `Error::LockHeld` names the session holding the
+  run lock.
+- `PlanError::DatabaseAhead`: the database is past this build's release (use
+  a newer build, or downgrade); `MigrationsNotOnTargetLine`: it is on another
+  release line; `MigrationsNotInCatalog`: a newer release ran (or a squash
+  or retirement replaced migrations without a record that matches; when
+  the build knows none of them, `build_knows_none` is set and the message
+  also suggests `stamp`, for a database another migration set made, such
+  as one of sqlx-schema 0.1);
+  `ReplacedWithUnrunMigrations`: the database ran migrations this build
+  has only merged (squashed or retired) with others it never ran, so an
+  older build must bring it up first (e.g. a lab that skipped the build
+  between two squashes and never ran what the second one added; `status`
+  shows the same advice, `DatabaseStatus::unknown_migrations` returns it);
+  `UnknownRelease`; `OutOfOrder`: a released migration ran without an
+  earlier one; `DevelopmentOutOfOrder`: an earlier development migration
+  cannot run after later ones the database ran (it says why).
+- `Error::HalfDone`, `NoHalfDoneMigration`, `NotResumable`, `NotAbortable`,
+  `NotReversible`; `Error::MigrationFailed` names the migrations the command
+  finished before the failure.
+- `CatalogError` (from `MigrationCatalog::build`) lists every problem with
+  the migrations, including released migrations that no longer match their
+  recorded checksum.
+- `Error::ChangedReleasedMigrations` (the database ran another version of a
+  released migration), `UntrustedStateTables`, and for stamp
+  `SchemaDiffers` (with the `SchemaComparison`).
+- `Error::File` names the file of an I/O error; `SourceDiffers` and
+  `ChangesFailed` come from the commands that edit the migrations directory.
+
+Warnings that did not stop a command are typed too (`Warning`), and a
+`RunOutcome` knows its `Operation`. `Runner::plan_change_to` gives the
+upgrade plan, or the downgrade plan when the database is past the release.
+
+**At application startup**, before opening the connection pool, make sure the
+database is at the release the build expects:
+
+```rust
+let outcome = runner.ensure_ready(StartupPolicy::Require).await?;
+```
+
+- `StartupPolicy::Require` only reads. It fails with `Error::NotReady` (listing
+  the pending migrations) when the database is behind; the migrations run in a
+  separate deployment step (the `upgrade` command) with the application stopped.
+  This is the policy for several instances and rolling deploys.
+- `StartupPolicy::Upgrade` runs the pending migrations, as `upgrade()`
+  does. Maintenance mode applies, so this only works when nothing else is
+  connected: one instance, called before its own pool opens.
+
+Both fail without changing anything when this build cannot use the database:
+a half-done migration, changed released migrations, migrations the build does
+not know (a newer release ran, or the database is behind what this build
+squashed or retired), a database past this build's release, or one
+on another release line. `Require` also reports a migration run in progress
+(`Error::RunInProgress`) instead of calling its half-done migration a
+problem. The outcome's `warnings` report changed development migrations.
 
 **`Verifier`** builds releases on scratch databases and checks every upgrade
 path:
@@ -200,36 +462,103 @@ println!("{}", report?);
 ```
 
 Other setters: `reversibility_checks` (default true), `scratch_setup_sql`, and
-`options` for a whole `VerificationOptions`. With the `embedded` feature,
+`options` for a whole `VerificationOptions`. In tests,
 `ScratchServerSource::Embedded(EmbeddedServerSettings::default())` starts a
-PostgreSQL for the run instead.
+PostgreSQL for the run instead; it needs the `embedded` feature, which
+belongs in `[dev-dependencies]` only (see Features).
+
+## Deploying
+
+Typically two programs care about migrations, and an operator wants a third
+way in:
+
+| Program | Does | Calls |
+|---|---|---|
+| The controller (starts PostgreSQL, then the servers) | migrates to the build's release before any server connects | `runner.ensure_ready(StartupPolicy::Upgrade)` |
+| The server | refuses to start on a database at another release | `runner.ensure_ready(StartupPolicy::Require)` |
+| Operations (in the controller, or a separate binary) | status, check, plan, upgrade, downgrade, revert, resume, abort | `Runner` methods, or the ready-made CLI |
+
+The controller can offer the ready-made command line under its own, on the
+database it already knows; it parses its own arguments any way it likes and
+hands over the rest:
+
+```rust
+// `controller migrations status` -> MigrationCli gets ["controller migrations", "status"]
+MigrationCli::new(catalog)
+    .connect_options(options)   // --database-url and DATABASE_URL are then not offered
+    .run_with_args(std::iter::once("controller migrations".to_owned()).chain(rest))
+    .await
+```
+
+`MigrationCli::new` offers the operations only. `.runner_options(..)` sets
+the lock timeout, the target release and the rest (`--lock-timeout` and
+`--disconnect-other-sessions` override them when given; call it before
+`.target_release(..)`, which it would replace). `run_with_args` prints results, returns the exit code and never
+exits the process. `stamp` compares schemas only, so the operations need no
+verification hooks. The example's `example-controller` and `example-server`
+binaries show both roles.
+
+A program that does not use the CLI can turn off the `cli` feature, and
+`sql-analysis` (which only development needs, and which needs libclang to
+build): `sqlx-schema = { version = "...", default-features = false, features
+= ["tls"] }` (`tls` is not on by default; see Features). Cargo turns on a
+feature for every crate of a workspace build that one of them asks for, so
+give such a server its own crate, or build it on its own (`cargo build -p
+server`); the example's binaries share a crate and its features.
+
+The **development** side (`verify`, `squash`, `release`, `dependencies`) runs
+in a binary of the project itself, because it needs the project's own
+catalog, Rust migration code and verification hooks, and Rust has no stable
+way for an already compiled program to load a library compiled later: a small
+binary like the example's `example-migrations` (`src/bin/migrations.rs` above,
+which `sqlx-schema init` writes). The installed `sqlx-schema` command runs it
+for you (`sqlx-schema squash propose --scratch-server URL`), or run it with `cargo run`:
+
+```sh
+cargo run --bin migrations -- squash propose --scratch-server postgres://user@localhost/postgres
+```
+
+(a Cargo alias in `.cargo/config.toml`, `migrations = "run --bin migrations --"`,
+makes that `cargo migrations squash propose ...`). It uses the source
+directory it was built from, so it belongs on developer machines; on a
+server, ship the operations.
 
 ## Command line
 
 ```text
 DATABASE_URL=postgres://user@host/app  example-migrations <command>
 
+operations (MigrationCli::new)
 releases                      release tree, possible upgrades, stranded releases
-status                        current release, applied migrations, half-done migration, plan
-plan    [--to RELEASE]        migrations an upgrade would run (default target: newest release)
-upgrade [--to RELEASE]        apply them (use --to development for unreleased migrations)
+status                        current release (with advice on unknown migrations), applied, half-done, plan
+check   [--to RELEASE]        is the database at the release? exit 0 yes, 3 migrations pending, 4 a run in progress, 1 unusable
+plan    [--to RELEASE]        migrations an upgrade (or a downgrade, to an earlier release) would run
+upgrade [--to RELEASE]        apply them (default: everything this build has, development migrations included)
+downgrade --to RELEASE        revert, newest first, everything not part of an earlier release
 revert  --migrations N        revert the newest N migrations
 resume                        finish a half-done migration from where it stopped
 abort                         undo a half-done migration
-verify  --scratch-server URL | --embedded   [--crash-checks]
-squash propose --release-name R4 --migration-prefix r4  --scratch-server URL | --embedded
-squash accept R4  --scratch-server URL | --embedded
-squash reject R4
-stamp   --as RELEASE  --scratch-server URL | --embedded
+stamp   --as RELEASE  --scratch-server URL
+
+development (.development_commands(hooks))
+verify  --scratch-server URL  [--crash-checks] [--skip-reversibility-checks]
+squash propose [--record hash|hash+ids|none]  --scratch-server URL
+squash accept  --scratch-server URL
+squash reject
 dependencies [--migration ID]  what each migration needs and why; what to review by hand
-release propose --release-name R3p1 --parent R3 --migrations a,b [--copy-prefix r2p2]  [server]
-release accept R3p1  [--scratch-server URL | --embedded]
+release cut R4 [--squash-records hash|hash+ids|none]  --scratch-server URL
+release retire --into R2 [--retire R1p3] [--record hash|hash+ids]  --scratch-server URL
+release propose --release-name R3p1 --parent R3 --migrations a,b  [--scratch-server URL]
+release accept R3p1  [--scratch-server URL]
 release reject R3p1
 
 common options
+  DATABASE_URL / SQLX_SCHEMA_SCRATCH_SERVER_URL   environment alternatives to --database-url / --scratch-server;
+                                prefer them (or PGPASSWORD, .pgpass) for passwords: arguments show in process listings
   --lock-timeout SECONDS        commands that change the database (default 60; 0 waits indefinitely)
   --disconnect-other-sessions   terminate other client sessions instead of refusing
-  --migrations-directory DIR    squash and release: where the migrations are (default: where the binary was built)
+  --source-directory DIR        squash and release: the crate holding the migration set (default: where the binary was built)
+  --scratch-setup FILE          SQL run once in the base of all scratch databases (e.g. CREATE EXTENSION)
 ```
 
 Commands that change the database take an advisory lock (one run per
@@ -237,18 +566,48 @@ database) and refuse while other sessions are connected
 (`--disconnect-other-sessions` terminates them). After a crash, `upgrade`
 refuses until you choose `resume` or `abort`. Shipped migrations are
 checksummed (their SQL, ignoring CRLF and a byte order mark, and how they run:
-execution modes and whether they have code): a changed released migration
-blocks runs, a changed development migration only warns.
+execution modes and whether they have code): a build whose released migrations
+no longer match the checksums the settings file records does not start, a database
+whose stored checksum of a released migration differs blocks runs, and a
+changed development migration only warns.
+
+Maintenance mode is a check, not a barrier: sessions with the runner's own
+`application_name` are ignored only when they belong to the same role and are
+idle, and nothing stops an application (or its connection pool) from
+connecting again after the check. To keep clients out for certain, stop them,
+or close the database to them for the run (`ALTER DATABASE app ALLOW_CONNECTIONS
+false` or `REVOKE CONNECT`, with the migration role exempt). Connect directly
+to PostgreSQL, not through a transaction-pooling proxy such as pgbouncer: the
+run lock is a session-level advisory lock, taken in the target database
+(`Runner::lock_key` is its key). Any role that can connect to that database
+can take the lock and so hold up migrations (`LockHeld` names who holds it);
+it does not stop servers from starting on a database that is ready.
 
 A statement that waits for a lock longer than `--lock-timeout` seconds
 (default 60; 0 waits indefinitely) fails the run instead of hanging, for
 example when an application reconnects during the run and holds a lock. It
 limits only waiting, not how long statements run.
 
-Commands that edit the migrations directory (`squash`, `release`) default to
-the directory the binary was built from; on another machine pass
-`--migrations-directory`. They refuse when the files there differ from what
-the binary embeds (rebuild first), and print the directory they change.
+`check` is the command-line form of `Runner::ensure_ready(StartupPolicy::Require)`
+for deployment scripts: it only reads, works while the application runs, and
+tells "run `upgrade`" (exit 3) apart from a database that needs a person (exit 1:
+a half-done or changed released migration, a newer release ran (or the
+database is behind a squash or retirement), another release line):
+
+```sh
+example-migrations check
+case $? in
+    0) ;;                                  # at the release: start the new version
+    3) example-migrations upgrade ;;       # with the application stopped
+    4) exit 75 ;;                          # another run is migrating: try again later
+    *) exit 1 ;;                           # needs a person: see the error
+esac
+```
+
+Commands that edit the migration set (`squash`, `release`) default to the
+crate the binary was built from; on another machine pass
+`--source-directory`. They refuse when the files there differ from what the
+binary embeds (rebuild first), and print the directory they change.
 `propose` writes a proposal completely or not at all, and `accept` is all or
 nothing: if it fails halfway (a locked file, a full disk), every change is
 undone and the error names the file.
@@ -256,13 +615,10 @@ undone and the error names the file.
 ## Verification without CI
 
 `verify` builds every release from scratch on throwaway databases and runs
-every possible upgrade, using either:
-
-* `--scratch-server postgres://user@host/postgres`: an existing server (most
-  accurate: same version, collations and extensions as production), or
-* `--embedded`: a PostgreSQL started for the run (build with the `embedded`
-  feature; `embedded-bundled` puts the binaries in the executable, or
-  `--postgres-installation DIR` uses an installed PostgreSQL without download).
+every possible upgrade, on an existing server:
+`--scratch-server postgres://user@host/postgres`, with a role that may create
+databases. The closer the server is to production (version, collations,
+extensions), the more the verification proves.
 
 Scratch databases are named `migration_verify_<run id>_<n>`, where the run id
 is a UUIDv7. A run removes its databases when it ends; databases left by a
@@ -302,12 +658,40 @@ The application provides `VerificationHooks`: `seed`, `check_invariants`,
 `verify_seals`, `sealed_tables` and `columns_excluded_from_data_comparison`
 (columns derived from `xmin`, such as seals, differ between upgrade paths).
 
+## Cutting a release
+
+Planning a release is the last step on the main line, before branching for
+it:
+
+1. `release cut R4 --scratch-server URL` verifies the build
+   (every release, every upgrade), then moves every migration of `dev/` into
+   `rel/R4/` under the same id, records R4 in the settings file with the
+   checksum of each migration, and moves development onto R4. A failure
+   halfway undoes everything.
+2. Commit, rebuild, and branch for R4 from that commit. Main goes on with new
+   migrations in `dev/`, on top of R4.
+
+Nothing is renamed, so a database that ran the development migrations (a lab
+setup) is at R4 afterwards, with nothing to stamp.
+
+Development migrations of branches merged at different times may reach a
+lab database out of order: it ran `0012_b`, then a branch with `0011_a` is
+merged. `upgrade` runs `0011_a` late (the plan says `out of order`) when the
+dependency analysis sees everything both do and `0012_b` does not depend on
+it; otherwise it refuses and says why (revert `0012_b` or recreate the
+database). Released migrations always run in their recorded order. A new project has no
+release yet: its settings file has no `[development] parent`, development
+builds on an empty database, and the first cut makes the root release.
+Patches are cut on the release branch the same way (`release cut R4p1`,
+whose parent is R4 there); bring its `rel/R4p1/` folder and settings entry to
+main so main can upgrade databases at R4p1.
+
 ## Releases from selected migrations
 
 Pick migrations for a patch release; the release gets them plus exactly
 what they need, nothing more:
 
-1. `release propose --release-name R3p1 --parent R3 --migrations dev_0007,dev_0012`
+1. `release propose --release-name R3p1 --parent R3 --migrations 0017_add_fax,0022_fax_index`
    plans the release and writes `migrations/proposals/R3p1/selection.toml`:
    every migration with why it is included (selected, or needed by another
    one: declared, or the objects it uses), and warnings to review: a
@@ -316,53 +700,159 @@ what they need, nothing more:
    migration uses that no migration on its line creates (they exist outside
    the migrations, so the target databases may lack them).
    * When the parent is the main head (the release development builds on)
-     it is a **main-line patch**: the migrations move out of development,
-     which then builds on the new release with the rest.
+     it is a **main-line patch**: the migrations move, with their ids, from
+     `dev/` to `rel/R3p1/`, and development then builds on the new release
+     with the rest.
    * Any other parent is a **backport**: the migrations and what that line
-     lacks are copied as `<copy-prefix>_<n>_<name>` (reviewable and editable
-     in the proposal), each linked to its original with `[[satisfies]]`.
-     A copy without its own `MigrationDefinition` uses the original's.
+     lacks are copied under new ids (the next numbers, or the current time,
+     with the originals' descriptions; reviewable and editable in the
+     proposal), each linked to its original with `[satisfies]` and recorded
+     in `[copies]`. A copy without its own `MigrationDefinition` uses the
+     original's.
 2. Review the proposal. Optionally verify it on a database: with
-   `--scratch-server URL` or `--embedded`, propose and accept build the
+   `--scratch-server URL`, propose and accept build the
    resulting release tree and run every verification check on it.
 3. `release accept R3p1` refuses a proposal whose migrations changed since,
-   then updates `releases.toml` (and copies backport migrations into place).
-   Or `release reject R3p1`.
+   then moves the release's migrations into `rel/R3p1/` and records the
+   release (with its checksums) in the settings file. Or `release reject R3p1`.
 
-## Release cut with squash
+## Retiring end-of-life releases
 
-A squash is a proposal you review before it changes anything:
+When old releases reach end of life, fold their history into the oldest
+release still supported:
 
-1. `squash propose --release-name R4 --migration-prefix r4 ...` merges
-   consecutive single-transaction SQL-only development migrations, keeps the
-   rest, and writes the result to `migrations/proposals/R4/`: the merged
-   migration directories and `proposal.toml` (the replaced migrations with
-   their checksums, the new release's migrations, and the verification
-   result). It verifies at once that the proposal gives the same schema and
-   data as the development migrations, and that its down files restore the
-   base.
+```sh
+sqlx-schema release retire --into R2 --retire R1p3 --scratch-server URL   # [--record hash|hash+ids]
+```
+
+The migrations of R2's whole lineage become one SQL baseline
+(`0001_baseline`: their SQL in order, without their Rust code, which on a
+fresh, empty database has no data to convert). Verification compares it with
+the full history from an empty database, schema and data, and refuses a
+difference, such as reference data a migration's code writes (put that in
+the baseline as SQL). Then R2 becomes the root, the releases before it go,
+and so do the side lines that do not lead to R2: each must be named with
+`--retire`, so no release is dropped by accident. The code files of retired
+migrations and their `pub mod` lines are deleted, and so are the settings
+file's entries about retired migrations (checksums, `[dependencies]`,
+`[copies]`, `[satisfies]`).
+
+Production databases at R2 or later ran exactly what the baseline replaced
+(or, when they came by way of a retired side line, its fix in place of the
+kept forward-port it satisfies, which is recorded by name too) and recognise
+it through its record (`hash`, the default, reveals nothing;
+`hash+ids` names the migrations); a record is required. A database at a
+retired release is refused: upgrade it to R2 with a build from before the
+retirement first.
+
+## Squashing development migrations
+
+A squash merges development migrations into fewer, as a proposal you review
+before it changes anything:
+
+1. `squash propose [--record hash|hash+ids|none] ...` merges consecutive
+   development migrations (a merged migration takes the prefix of the first
+   one it replaces: `0010_squashed`; when that one is itself a squash's
+   result, the id also gets 8 hex digits of the squash's fingerprint, since
+   databases may have run the old one: `0010_squashed_1f2e3d4c`), keeps the rest, and writes the result to `migrations/proposals/development/`: the
+   merged migration directories and `squash.toml` (the replaced migrations
+   with their checksums, the new migrations, and the verification result). It
+   verifies at once that the proposal gives the same schema and data as the
+   development migrations, and that its down files restore the base.
 2. Review the proposal; edit its SQL if you like (commit it so the team can
    review it too).
-3. `squash accept R4 ...` reads the proposal back, refuses it if development
+3. `squash accept ...` reads the proposal back, refuses it if development
    changed since `propose`, verifies it again, and only if it is equivalent
-   copies the merged migrations into `migrations/`, adds `R4` to
-   `releases.toml` (development moves on top of it), deletes the merged
-   development migrations and the proposal. Or `squash reject R4` deletes
-   the proposal.
-4. Rebuild. Developer databases that ran the old development migrations:
-   `stamp --as R4` compares their schema with a fresh R4 and, if identical,
-   records them as R4.
+   replaces the merged migrations in `dev/` and records in the settings
+   file's `[squashed]` what each merged migration replaced. Or `squash
+   reject` deletes the proposal.
 
-`--migrations-directory` overrides where the migrations are; by default it
-is the directory `embed_migrations!` read when the application was built.
+Migrations with code merge too. The merged migration's SQL before the first
+code is its `up.pre.sql` and after the last its `up.post.sql`; between them
+its code runs the originals' code and the SQL between it as steps
+(`sqlx_schema::Steps`). The proposal holds its generated code file
+(`code/m<id>/mod.rs`), and accepting moves the originals' code files,
+unchanged, into `src/migrations/m<id>/` as its submodules. It runs in phases
+when an original does: each SQL step commits on its own, each code step
+batches as its original did, and the checkpoint records the step and that
+step's own checkpoint, so a resume continues inside the step where it
+stopped. It is not abortable. Kept apart: migrations with abort files,
+phased ones that cannot resume, code not in a code file, a direction whose
+code runs in one transaction next to a migration phased in that direction
+(that code must keep running inside one transaction), migrations linked by
+`[satisfies]` (another release line names them), and ones declaring
+`tables_receiving_new_xmin` (an `Execution` field) without code. The generated code is verified as
+generated: edit it after accepting, then verify again.
+
+The record lets databases that ran the replaced migrations (lab setups) go
+on without anything by hand: such a database counts as having run the merged
+migration, and the next `upgrade` records it so. `--record` chooses what is
+written:
+
+| Record | Written | Reveals | A database that ran an edited or partial set |
+|---|---|---|---|
+| `hash+ids` (default) | each replaced id with its checksum | the replaced ids | refused, naming what differs |
+| `hash` | one fingerprint (SHA-256 over the sorted tokens of the id/checksum pairs) | nothing | refused: `stamp` or recreate |
+| `none` | nothing | nothing | every such database needs `stamp --as development` |
+
+`release cut` turns the records of the migrations it releases into the
+fingerprint of each one's squash by default (`--squash-records hash`), so nothing about
+development work is readable in a release; `hash+ids` keeps them, `none`
+drops them. A database that ran migrations of several separate squashes is
+recognised too: its unknown migrations are split into groups that match the
+fingerprints (with more than 16 unknown migrations not named by a record, only
+their whole set is compared).
+
+Squashing a squash's result again keeps the earlier record: a named one gets
+the checksum of the migration it produced, a `hash` one is keyed by that
+migration's token (a SHA-256 of its id and checksum) instead of its id, so it
+still names nothing. Recognition replays the squashes in turn, so a lab
+database that ran the originals and skipped every build in between is
+recognised as well as one that upgraded in between.
+
+`--source-directory` overrides where the migration set is; by default it is
+the crate `catalog!()` (or `embed_migrations!`) read when the application was built.
+
+## Security
+
+- **Connections**: the `tls` feature (not on by default; turn it on for a
+  database reached over a network) encrypts database connections; put
+  `sslmode=verify-full` (and `sslrootcert=...` for a private CA) in the
+  URL in production, so a privileged migration role never talks in plain
+  text or to an impostor. Pass passwords through `DATABASE_URL`,
+  `SQLX_SCHEMA_SCRATCH_SERVER_URL`, `PGPASSWORD` or `.pgpass`, not on the
+  command line; help output never shows them, and neither does `Debug`.
+- **State tables**: `public.migration_state` and `public.migration_event_log`
+  are trusted only when they belong to the migration role (or a role it
+  really belongs to, or a superuser) and carry no triggers, rules or row
+  security; otherwise every command refuses. Before PostgreSQL 15 any role
+  may create tables in `public`, and whoever owns these tables could forge
+  the state or run code with the migration role's privileges.
+- **Maintenance mode** is a check, not a barrier (see Command line).
+- **Embedded PostgreSQL** (tests only) keeps its data in a private (0700) temporary
+  directory with a random password and listens on localhost only. Cleaning
+  up after killed runs touches only directories of the same user. Its
+  binaries are downloaded once into `~/.theseus` (over TLS, and checked
+  against the release's SHA-256 file when it publishes one, which comes from
+  the same place); pin a version (`EmbeddedServerSettings::version`, e.g.
+  `=18.1.0`) or use `installation_directory` / `embedded-bundled` where that
+  matters.
+- **Migration SQL, migration code and `--scratch-setup`** are trusted input:
+  they run with the privileges of the role that runs them. Before
+  PostgreSQL 15 any role may also create functions and operators in
+  `public`, which an unqualified call in migration SQL could resolve to
+  (CVE-2018-1058); schema-qualify calls, or `REVOKE CREATE ON SCHEMA public
+  FROM PUBLIC`.
 
 ## Features
 
 | Feature | Default | What it does |
 |---|---|---|
+| `tls` | no | TLS for database connections (rustls with the Mozilla root certificates; a private CA through `sslrootcert`). Without it, `sslmode=prefer` (sqlx's default) silently connects in plain text and `sslmode=require` fails. In production use `sslmode=verify-full` in the URL, so a privileged migration role never talks to the database unencrypted or to an impostor. |
+| `cli` | yes | The ready-made command line (`cli::MigrationCli`, built on clap). Programs that only call the library can leave it out. |
 | `sql-analysis` | yes | Finds dependencies by parsing migration SQL with PostgreSQL's parser (`pg_query`). Building it needs a C compiler and libclang (on Windows: LLVM, e.g. `winget install LLVM.LLVM`). Without it (`default-features = false`) nothing is analysed and every migration is assumed to depend on all earlier ones in its line, so release selections stay safe but pull in more. |
-| `embedded` | no | `--embedded`: start a PostgreSQL for verification (downloaded once to `~/.theseus`). |
-| `embedded-bundled` | no | The same, with the PostgreSQL binaries built into the executable (no download). |
+| `embedded` | no | For tests only: `ScratchServerSource::Embedded` starts a throwaway PostgreSQL (downloaded once to `~/.theseus`). Enable it in `[dev-dependencies]`, never for a crate that is deployed. It also turns on TLS in sqlx for test builds, so tests pass whether or not `tls` is on; check that the deployed build has `tls`. |
+| `embedded-bundled` | no | The same, with the PostgreSQL binaries built into the test executable (no download). |
 
 ## Tests
 
@@ -387,17 +877,56 @@ The tests cover:
 
 * the runner: fresh installs, the patch line R1p3 -> R3, refusing R1p3 ->
   R2, resume from a checkpoint, abort via SQL and via an undo table
-  (including an interrupted abort), a simulated power loss, maintenance mode,
-  the lock timeout, checksums (also through an aborted revert), revert
-  (refused by an older binary), and older bookkeeping tables;
+  (including an interrupted abort), a simulated power loss, maintenance mode
+  (also against a client using the runner's name), the lock timeout,
+  checksums (also through an aborted revert, and the checksums
+  the settings file records, which every accepted release gets), revert (refused by an older
+  binary), downgrades, `ensure_ready` (pending, ahead, another line, a run in
+  progress, who holds the lock), and older bookkeeping tables;
+* security: state tables prepared by another role or with a rule, TLS
+  support, passwords kept out of help and `Debug` output, terminal escapes
+  from the state tables, and embedded-server clean-up limited to the user's
+  own private directories;
 * verification of the example (with crash checks), deliberately broken
   catalogs, the schema snapshot (domains, policies, row security), squash
-  proposals (accepted, edited, stale, failing halfway), and stamp;
+  proposals (accepted, edited, stale, failing halfway), squash records
+  (lab databases recognised by ids or fingerprint, or stamped without a
+  record), and stamp;
+* squashing migrations with code: the merged steps verified equivalent and
+  resumed after crashes in each step, and accept undone after a failure;
+* release cut (a lab database follows, the first release of a new
+  project), release retire (a baseline that databases at later releases,
+  also by way of a retired side line, recognise; changed files refused),
+  latest as the default target and development migrations out of order;
 * releases from selected migrations: main-line patches, backports with
   inherited definitions, stale proposals, rollback, and verification;
 * the dependency analysis (pinned SQL cases) and the command line (exit
-  codes, messages, every command);
-* compile errors of `embed_migrations!` (`trybuild`).
+  codes, messages, every command), including the example controller and
+  server;
+* the `sqlx-schema` command (init, new, the project file, the crate you
+  stand in, untrusted locations) and the layout (settings file, folders,
+  naming schemes);
+* compile errors of `catalog!` and `embed_migrations!` (`trybuild`).
+
+The life of a migration set, as a team lives it, is a separate test that
+`cargo test --workspace` leaves out, because it compiles a crate many times
+(a few minutes on the first run):
+
+```text
+cargo test -p sqlx-schema-example --test lifecycle
+```
+
+A new crate in a scratch workspace (outside this repository, using its
+crates) is set up with the real `sqlx-schema` command and compiled at every
+step, and every build is kept: migrations with code, release cuts, a squash,
+a feature branch built before it and merged after it, a squash of the
+squash's result, and a retirement, with `hash+ids` and `hash` records. Lab
+and production databases upgraded by older builds meet newer ones: labs
+that ran the originals or the first squash are recognised, one that ran
+only part of what the second squash merged is told to take an older build
+first, production runs the merged code, a build of R1 refuses R2's
+database, one at the retired R1 is refused until a build of R2 brings it
+up, and the retirement leaves only the baseline's squash record.
 
 To run them against an existing server instead (for example one with
 production's version and extensions):

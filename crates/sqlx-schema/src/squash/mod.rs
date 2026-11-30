@@ -1,22 +1,27 @@
-//! Squashing the development migrations into a new release, as a reviewed
-//! proposal.
+//! Squashing the development migrations into fewer, as a reviewed proposal.
 //!
 //! 1. `squash propose` plans a [`SquashDraft`] (merging what can be merged),
-//!    writes it as a [`SquashProposal`] under `migrations/proposals/<release>/`
+//!    writes it as a [`SquashProposal`] under `migrations/proposals/development/`
 //!    and verifies it.
 //! 2. The developer reviews, and may edit, the merged SQL.
 //! 3. `squash accept` reads the proposal back as an [`ExecutableSquash`],
 //!    verifies again that it gives the same schema and data as the
-//!    development migrations, and only then moves it into `migrations/`
-//!    and cuts the release in `releases.toml`. `squash reject` deletes it.
+//!    development migrations, and only then replaces them in `dev/` and
+//!    records what each merged migration replaced (see [`SquashRequest`]),
+//!    so databases that ran the replaced migrations are recognised.
+//!    `squash reject` deletes it.
+//!
+//! Memory: migrations read from proposal files are turned into catalog
+//! [`Migration`](crate::Migration)s, which refer to `'static` files, so
+//! their text is leaked (a few kilobytes per migration, per call). That is
+//! fine for the one-shot commands this is for; a long-running program should
+//! not call it in a loop.
 
 mod draft;
 mod proposal;
 
-pub(crate) use draft::leak_loaded_migration;
-pub use draft::{DraftMigration, ExecutableSquash, SquashDraft, SquashPlanner};
-pub(crate) use proposal::check_release_name;
+pub use draft::{DraftMigration, ExecutableSquash, SquashDraft};
 pub use proposal::{
-    AcceptedSquash, PROPOSAL_FILE, ProposalFile, ProposalVerification, ProposedMigration, ReplacedMigration,
-    SquashProposal,
+    AcceptedSquash, ProposedMigration, ReplacedMigration, SQUASH_FILE, SquashFile, SquashProposal, SquashRequest,
+    SquashVerification, VerifiedSquash,
 };

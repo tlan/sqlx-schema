@@ -2,7 +2,8 @@
 //! a fresh build, without relying on CI.
 //!
 //! The verifier works on scratch databases ([`ScratchServer`]), either on an
-//! existing server or on an embedded PostgreSQL:
+//! existing server or, in tests (the `embedded` feature, as a dev-dependency),
+//! on an embedded PostgreSQL:
 //!
 //! 1. **Catalog**: every release can reach the main head (no missing
 //!    forward-port).
@@ -34,6 +35,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use sqlx::{Connection, PgConnection};
+use sqlx_schema_layout::Problems;
 
 pub use data::{DataDifference, DataSnapshot, XminSnapshot};
 #[cfg(feature = "embedded")]
@@ -54,6 +56,8 @@ use crate::squash::ExecutableSquash;
 use crate::state::StateTables;
 
 /// Which optional checks run, and how scratch databases are prepared.
+/// Build it with `VerificationOptions { field: value, ..Default::default() }`
+/// (or the [`VerifierBuilder`] setters): later versions may add fields.
 #[derive(Clone, Debug)]
 pub struct VerificationOptions {
     /// Revert each release's migrations newest first and check that the
@@ -77,6 +81,7 @@ impl Default for VerificationOptions {
 
 /// Outcome of one check.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CheckOutcome {
     /// The check found nothing wrong.
     Passed,
@@ -88,6 +93,7 @@ pub enum CheckOutcome {
 
 /// One named check and its outcome.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct CheckResult {
     /// What was checked, e.g. `upgrade R2 -> R3: invariants and seals`.
     pub name: String,
@@ -119,7 +125,8 @@ impl VerificationReport {
     }
 
     /// Record `name` as passed when `problems` is empty, else as failed.
-    fn expect_none(&mut self, name: impl Into<String>, problems: Vec<String>) {
+    fn expect_none(&mut self, name: impl Into<String>, problems: impl Into<Problems>) {
+        let problems = problems.into();
         if problems.is_empty() {
             self.pass(name);
         } else {
@@ -170,11 +177,29 @@ impl fmt::Display for VerificationReport {
 struct ReleaseTemplate {
     database: ScratchDatabase,
     schema: SchemaSnapshot,
-    /// Schema right before each migration of the release ran, for reversibility.
+    /// Schema right before each migration of the release ran, for
+    /// reversibility; empty unless [`TemplateExtras`] asked for it.
     schema_before_each_migration: Vec<(MigrationId, SchemaSnapshot)>,
 }
 
 type ReleaseTemplates = BTreeMap<ReleaseName, ReleaseTemplate>;
+
+/// What building the templates keeps besides each finished release, for
+/// the checks that will run.
+#[derive(Clone, Copy)]
+struct TemplateExtras {
+    /// The schema before each migration, for the reversibility check (a
+    /// dozen catalog queries per migration).
+    schema_before_each_migration: bool,
+    /// Run the crash checks of each resumable or abortable migration on a
+    /// copy of the database right before it (instead of replaying the
+    /// release's earlier migrations for each); one copy exists at a time.
+    crash_checks: bool,
+}
+
+impl TemplateExtras {
+    const NONE: TemplateExtras = TemplateExtras { schema_before_each_migration: false, crash_checks: false };
+}
 
 /// Schema and data of one database at one moment.
 struct DatabaseSnapshot {
@@ -208,6 +233,12 @@ pub struct Verifier {
     options: VerificationOptions,
 }
 
+impl fmt::Debug for Verifier {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("Verifier").field("options", &self.options).finish_non_exhaustive()
+    }
+}
+
 /// Builds and starts a [`Verifier`]:
 ///
 /// ```no_run
@@ -232,6 +263,16 @@ pub struct VerifierBuilder {
     source: ScratchServerSource,
     hooks: Arc<dyn VerificationHooks>,
     options: VerificationOptions,
+}
+
+impl fmt::Debug for VerifierBuilder {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("VerifierBuilder")
+            .field("source", &self.source)
+            .field("options", &self.options)
+            .finish_non_exhaustive()
+    }
 }
 
 impl VerifierBuilder {
@@ -299,78 +340,29 @@ impl Verifier {
 
     /// Run every check.
     pub async fn run(&self) -> Result<VerificationReport, Error> {
-        let mut report = VerificationReport::default();
+        let mut run = VerificationRun { verifier: self, report: VerificationReport::default() };
         let reachability = ReachabilityReport::compute(&self.catalog);
-        self.check_reachability(&reachability, &mut report);
-        self.check_transaction_control(&mut report);
+        run.check_reachability(&reachability);
+        run.check_transaction_control();
 
-        let templates = self.build_templates(self.catalog.tree().parents_first(), &mut report).await?;
+        let extras = TemplateExtras {
+            schema_before_each_migration: self.options.reversibility_checks,
+            crash_checks: self.options.crash_checks,
+        };
+        let templates = run.build_templates(self.catalog.tree().parents_first(), extras).await?;
         if self.options.reversibility_checks {
             for (release, template) in &templates {
-                self.check_reversibility(*release, template, &mut report).await?;
+                run.check_reversibility(*release, template).await?;
             }
         }
         for route in &reachability.routes {
             if self.catalog.tree().is_ancestor(route.from, route.to) {
-                self.check_upgrade_along_line(route, &templates, &mut report).await?;
+                run.check_upgrade_along_line(route, &templates).await?;
             } else {
-                self.check_upgrade_across_lines(route, &templates, &mut report).await?;
+                run.check_upgrade_across_lines(route, &templates).await?;
             }
         }
-        if self.options.crash_checks {
-            self.check_crashes(&templates, &mut report).await?;
-        }
-        Ok(report)
-    }
-
-    /// No migration file (any direction, pre, post or abort) may contain
-    /// transaction control: a `COMMIT` would end the runner's transaction
-    /// halfway, separating the work from its state update. Needs the
-    /// `sql-analysis` feature; without it the check is a warning.
-    fn check_transaction_control(&self, report: &mut VerificationReport) {
-        let name = "no migration file controls transactions";
-        if !crate::sql_analysis::ANALYSIS_AVAILABLE {
-            report.warn(name, "not checked: built without the sql-analysis feature");
-            return;
-        }
-        let mut found = Vec::new();
-        for migration in self.catalog.migrations() {
-            for direction in [Direction::Up, Direction::Down] {
-                let files = migration.direction_files(direction);
-                let sql: Vec<(&str, &str)> = files
-                    .pre
-                    .iter()
-                    .chain(files.post)
-                    .chain(files.abort.iter())
-                    .map(|file| (file.file_name, file.sql))
-                    .collect();
-                let analysis = crate::sql_analysis::analyse_migration(&sql);
-                found.extend(analysis.transaction_control().map(|statement| {
-                    format!(
-                        "{}/{}:{}: transaction control must not appear in a migration file",
-                        migration.id, statement.file_name, statement.line
-                    )
-                }));
-            }
-        }
-        report.expect_none(name, found);
-    }
-
-    fn check_reachability(&self, reachability: &ReachabilityReport, report: &mut VerificationReport) {
-        let main_head = self.catalog.tree().main_head();
-        let name = format!("every release can reach {main_head}");
-        if reachability.stranded_releases.is_empty() {
-            report.pass(name);
-            return;
-        }
-        for stranded in &reachability.stranded_releases {
-            let message = format!("{} cannot reach {main_head}: {}", stranded.release, stranded.reason);
-            if stranded.development_carries_forward_port {
-                report.warn(&name, format!("{message} (development already carries the forward-port)"));
-            } else {
-                report.fail(&name, format!("{message}; add a forward-port migration linked with `Satisfies`"));
-            }
-        }
+        Ok(run.report)
     }
 
     async fn connect(&self, database: &ScratchDatabase) -> Result<PgConnection, Error> {
@@ -407,19 +399,171 @@ impl Verifier {
         Ok(schema)
     }
 
+    fn migrations_of(&self, ids: &[MigrationId]) -> Vec<Migration> {
+        ids.iter().map(|id| *self.catalog.migration(*id)).collect()
+    }
+
+    /// Prove that a squash draft gives the same schema and data as the
+    /// development migrations it replaces, and that its down files restore the
+    /// base schema.
+    pub async fn verify_squash(&self, draft: &ExecutableSquash) -> Result<VerificationReport, Error> {
+        let mut run = VerificationRun { verifier: self, report: VerificationReport::default() };
+        let tree = self.catalog.tree();
+        let (original, squashed, base_schema, base_name) = match draft.base_release {
+            Some(base_release) => {
+                let templates = run.build_templates(tree.path_from_root(base_release), TemplateExtras::NONE).await?;
+                let Some(base) = templates.get(&base_release) else {
+                    run.report.fail("squash", format!("{base_release} could not be built"));
+                    return Ok(run.report);
+                };
+                let original = self.server.copy(&base.database, "squash: original development migrations").await?;
+                let squashed = self.server.copy(&base.database, "squash: draft migrations").await?;
+                (original, squashed, base.schema.clone(), base_release.to_string())
+            }
+            None => {
+                let original = self.server.create_empty("squash: original migrations").await?;
+                let squashed = self.server.create_empty("squash: draft migrations").await?;
+                let mut connection = self.connect(&squashed).await?;
+                let schema = SchemaSnapshot::capture(&mut connection).await?;
+                connection.close().await?;
+                (original, squashed, schema, "an empty database".to_owned())
+            }
+        };
+        let draft_migrations = &draft.migrations;
+        let original_ok = run
+            .apply_migrations_checked(&original, &self.migrations_of(&draft.replaced_migrations), "squash: original")
+            .await?;
+        let squashed_ok = run.apply_migrations_checked(&squashed, draft_migrations, "squash: draft").await?;
+
+        if original_ok && squashed_ok {
+            let expected = self.snapshot(&original).await?;
+            let actual = self.snapshot(&squashed).await?;
+            run.report.expect_none(
+                "squash draft gives the same schema and data as the development migrations",
+                actual.differences(&expected),
+            );
+
+            if draft_migrations.iter().all(Migration::is_reversible) {
+                let mut connection = self.connect(&squashed).await?;
+                let mut problems = Vec::new();
+                for migration in draft_migrations.iter().rev() {
+                    if let Err(error) =
+                        MigrationExecutor::new(*migration, None).run(&mut connection, Direction::Down).await
+                    {
+                        problems.push(error.to_string());
+                        break;
+                    }
+                }
+                if problems.is_empty() {
+                    let comparison = SchemaSnapshot::capture(&mut connection).await?.compare(&base_schema);
+                    if !comparison.is_identical() {
+                        problems.push(format!(
+                            "schema after reverting the draft differs from {base_name}: {}",
+                            comparison.summary(5)
+                        ));
+                    }
+                }
+                connection.close().await?;
+                run.report.expect_none("squash draft reverts to the base release schema", problems);
+            }
+        }
+        self.server.drop_database(&original).await?;
+        self.server.drop_database(&squashed).await?;
+        Ok(run.report)
+    }
+
+    /// Record `runner`'s database as being exactly at `release`, after
+    /// checking that its schema matches a fresh build of that release. Used
+    /// after a squash, for databases that ran the replaced development migrations.
+    pub async fn stamp(&self, runner: &Runner, release: &str) -> Result<SchemaComparison, Error> {
+        let release = runner
+            .catalog()
+            .find_release(release)
+            .ok_or_else(|| Error::Plan(crate::plan::PlanError::UnknownRelease(release.to_owned())))?;
+        let mut run = VerificationRun { verifier: self, report: VerificationReport::default() };
+        let templates = run.build_templates(self.catalog.tree().path_from_root(release), TemplateExtras::NONE).await?;
+        let template = templates.get(&release).ok_or_else(|| {
+            let failures: Vec<String> =
+                run.report.failures().map(|check| format!("{}: {:?}", check.name, check.outcome)).collect();
+            Error::Verification(format!("could not build {release}: {}", failures.join("; ")))
+        })?;
+
+        // Compared inside the maintenance session, so nothing can change
+        // the schema between the comparison and the stamp.
+        runner.write_stamp(release, &template.schema).await
+    }
+}
+
+/// One verification in progress: the checks record their results in
+/// `report` as they run.
+struct VerificationRun<'verifier> {
+    verifier: &'verifier Verifier,
+    report: VerificationReport,
+}
+
+impl VerificationRun<'_> {
+    /// No migration file (any direction, pre, post or abort) may contain
+    /// transaction control: a `COMMIT` would end the runner's transaction
+    /// halfway, separating the work from its state update. Needs the
+    /// `sql-analysis` feature; without it the check is a warning.
+    fn check_transaction_control(&mut self) {
+        let name = "no migration file controls transactions";
+        if !crate::sql_analysis::ANALYSIS_AVAILABLE {
+            self.report.warn(name, "not checked: built without the sql-analysis feature");
+            return;
+        }
+        let mut found = Vec::new();
+        for migration in self.verifier.catalog.migrations() {
+            for direction in [Direction::Up, Direction::Down] {
+                let files = migration.direction_files(direction);
+                let sql: Vec<(&str, &str)> = files
+                    .pre
+                    .iter()
+                    .chain(files.post)
+                    .chain(files.abort.iter())
+                    .map(|file| (file.file_name, file.sql))
+                    .collect();
+                let analysis = crate::sql_analysis::analyse_migration(&sql);
+                found.extend(analysis.transaction_control().map(|statement| {
+                    format!(
+                        "{}/{}:{}: transaction control must not appear in a migration file",
+                        migration.id, statement.file_name, statement.line
+                    )
+                }));
+            }
+        }
+        self.report.expect_none(name, found);
+    }
+
+    fn check_reachability(&mut self, reachability: &ReachabilityReport) {
+        let main_head = self.verifier.catalog.tree().main_head();
+        let name = format!("every release can reach {main_head}");
+        if reachability.stranded_releases.is_empty() {
+            self.report.pass(name);
+            return;
+        }
+        for stranded in &reachability.stranded_releases {
+            let message = format!("{} cannot reach {main_head}: {}", stranded.release, stranded.reason);
+            if stranded.development_carries_forward_port {
+                self.report.warn(&name, format!("{message} (development already carries the forward-port)"));
+            } else {
+                self.report.fail(&name, format!("{message}; add a forward-port migration linked with `Satisfies`"));
+            }
+        }
+    }
+
     /// Apply one migration's up direction and run the per-migration checks. Returns
     /// false (and records a failure) when the migration itself fails.
     async fn apply_migration_checked(
-        &self,
+        &mut self,
         connection: &mut PgConnection,
         migration: &Migration,
         context: &str,
-        report: &mut VerificationReport,
     ) -> Result<bool, Error> {
-        let sealed_tables = self.hooks.sealed_tables();
+        let sealed_tables = self.verifier.hooks.sealed_tables();
         let before = XminSnapshot::capture(connection, sealed_tables).await?;
         if let Err(error) = MigrationExecutor::new(*migration, None).run(connection, Direction::Up).await {
-            report.fail(format!("{context}: apply {}", migration.id), error.to_string());
+            self.report.fail(format!("{context}: apply {}", migration.id), error.to_string());
             return Ok(false);
         }
         let after = XminSnapshot::capture(connection, sealed_tables).await?;
@@ -429,7 +573,7 @@ impl Verifier {
             .filter(|table| !migration.definition.tables_receiving_new_xmin.contains(&table.as_str()))
             .collect();
         if !undeclared.is_empty() {
-            report.fail(
+            self.report.fail(
                 format!("{context}: xmin declarations of {}", migration.id),
                 format!(
                     "writes new row versions in sealed table(s) {} without listing them in tables_receiving_new_xmin",
@@ -437,25 +581,24 @@ impl Verifier {
                 ),
             );
         }
-        let state = self.database_state(connection).await?;
-        if let Err(error) = self.hooks.verify_seals(connection, &state).await {
-            report.fail(format!("{context}: seals after {}", migration.id), error.to_string());
+        let state = self.verifier.database_state(connection).await?;
+        if let Err(error) = self.verifier.hooks.verify_seals(connection, &state).await {
+            self.report.fail(format!("{context}: seals after {}", migration.id), error.to_string());
         }
         Ok(true)
     }
 
     /// Apply migrations in order; stops at the first failing migration.
     async fn apply_migrations_checked(
-        &self,
+        &mut self,
         database: &ScratchDatabase,
         migrations: &[Migration],
         context: &str,
-        report: &mut VerificationReport,
     ) -> Result<bool, Error> {
-        let mut connection = self.connect(database).await?;
+        let mut connection = self.verifier.connect(database).await?;
         let mut all_applied = true;
         for migration in migrations {
-            if !self.apply_migration_checked(&mut connection, migration, context, report).await? {
+            if !self.apply_migration_checked(&mut connection, migration, context).await? {
                 all_applied = false;
                 break;
             }
@@ -465,73 +608,84 @@ impl Verifier {
     }
 
     /// Run invariants and seal verification, recording one check.
-    async fn check_invariants_and_seals(
-        &self,
-        database: &ScratchDatabase,
-        context: &str,
-        report: &mut VerificationReport,
-    ) -> Result<(), Error> {
-        let mut connection = self.connect(database).await?;
-        let state = self.database_state(&mut connection).await?;
+    async fn check_invariants_and_seals(&mut self, database: &ScratchDatabase, context: &str) -> Result<(), Error> {
+        let mut connection = self.verifier.connect(database).await?;
+        let state = self.verifier.database_state(&mut connection).await?;
         let mut problems = Vec::new();
-        if let Err(error) = self.hooks.check_invariants(&mut connection, &state).await {
+        if let Err(error) = self.verifier.hooks.check_invariants(&mut connection, &state).await {
             problems.push(format!("invariant: {error}"));
         }
-        if let Err(error) = self.hooks.verify_seals(&mut connection, &state).await {
+        if let Err(error) = self.verifier.hooks.verify_seals(&mut connection, &state).await {
             problems.push(format!("seals: {error}"));
         }
         connection.close().await?;
-        report.expect_none(format!("{context}: invariants and seals"), problems);
+        self.report.expect_none(format!("{context}: invariants and seals"), problems);
         Ok(())
-    }
-
-    fn migrations_of(&self, ids: &[MigrationId]) -> Vec<Migration> {
-        ids.iter().map(|id| *self.catalog.migration(*id)).collect()
     }
 
     /// Build templates for `releases` (parents before children).
     async fn build_templates(
-        &self,
+        &mut self,
         releases: Vec<ReleaseName>,
-        report: &mut VerificationReport,
+        extras: TemplateExtras,
     ) -> Result<ReleaseTemplates, Error> {
-        let tree = self.catalog.tree();
+        let tree = self.verifier.catalog.tree();
         let mut templates = ReleaseTemplates::new();
         for release in releases {
             let context = format!("build {release} from scratch");
             let database = match tree.release(release).parent {
-                None => self.server.create_empty(format!("release {release}")).await?,
+                None => self.verifier.server.create_empty(format!("release {release}")).await?,
                 Some(parent) => match templates.get(&parent) {
                     Some(parent_template) => {
-                        self.server.copy(&parent_template.database, format!("release {release}")).await?
+                        self.verifier.server.copy(&parent_template.database, format!("release {release}")).await?
                     }
                     None => {
-                        report.warn(&context, format!("skipped because {parent} could not be built"));
+                        self.report.warn(&context, format!("skipped because {parent} could not be built"));
+                        if extras.crash_checks {
+                            self.skip_crash_checks(&tree.release(release).migrations, "its release could not be built");
+                        }
                         continue;
                     }
                 },
             };
 
-            let mut connection = self.connect(&database).await?;
+            let mut connection = self.verifier.connect(&database).await?;
             let mut schema_before_each_migration = Vec::new();
             let mut built = true;
-            for migration in self.migrations_of(&tree.release(release).migrations) {
-                schema_before_each_migration.push((migration.id, SchemaSnapshot::capture(&mut connection).await?));
-                if !self.apply_migration_checked(&mut connection, &migration, &context, report).await? {
+            let release_migrations = &tree.release(release).migrations;
+            for (position, migration) in self.verifier.migrations_of(release_migrations).into_iter().enumerate() {
+                if extras.schema_before_each_migration {
+                    schema_before_each_migration.push((migration.id, SchemaSnapshot::capture(&mut connection).await?));
+                }
+                let mode = migration.mode(Direction::Up);
+                if extras.crash_checks && (mode.is_resumable() || mode.is_abortable()) {
+                    // Copying needs the database free of connections.
+                    connection.close().await?;
+                    let start = self.verifier.server.copy(&database, format!("crash {} start", migration.id)).await?;
+                    self.check_crashes(&migration, start).await?;
+                    connection = self.verifier.connect(&database).await?;
+                }
+                if !self.apply_migration_checked(&mut connection, &migration, &context).await? {
+                    if extras.crash_checks {
+                        self.skip_crash_checks(
+                            &release_migrations[position + 1..],
+                            "its release could not be built up to it",
+                        );
+                    }
                     built = false;
                     break;
                 }
             }
-            if built && let Err(error) = self.hooks.seed(&mut connection, release).await {
-                report.fail(format!("seed {release}"), error.to_string());
+            if built && let Err(error) = self.verifier.hooks.seed(&mut connection, release).await {
+                self.report.fail(format!("seed {release}"), error.to_string());
                 built = false;
             }
             let schema = SchemaSnapshot::capture(&mut connection).await?;
             connection.close().await?;
 
             if built {
-                report.pass(&context);
-                self.check_invariants_and_seals(&database, &format!("release {release}"), report).await?;
+                self.report.pass(&context);
+                self.check_invariants_and_seals(&database, &format!("release {release}")).await?;
                 templates.insert(release, ReleaseTemplate { database, schema, schema_before_each_migration });
             }
         }
@@ -540,85 +694,74 @@ impl Verifier {
 
     /// Revert the release's migrations newest first on a copy, comparing the
     /// schema with the schema before each migration.
-    async fn check_reversibility(
-        &self,
-        release: ReleaseName,
-        template: &ReleaseTemplate,
-        report: &mut VerificationReport,
-    ) -> Result<(), Error> {
+    async fn check_reversibility(&mut self, release: ReleaseName, template: &ReleaseTemplate) -> Result<(), Error> {
         if template.schema_before_each_migration.is_empty() {
             return Ok(());
         }
-        let copy = self.server.copy(&template.database, format!("revert {release}")).await?;
-        let mut connection = self.connect(&copy).await?;
+        let copy = self.verifier.server.copy(&template.database, format!("revert {release}")).await?;
+        let mut connection = self.verifier.connect(&copy).await?;
         for (migration_id, schema_before) in template.schema_before_each_migration.iter().rev() {
-            let migration = self.catalog.migration(*migration_id);
+            let migration = self.verifier.catalog.migration(*migration_id);
             let name = format!("revert {migration_id} ({release})");
             if !migration.is_reversible() {
-                report
+                self.report
                     .warn(name, "not reversible (no down files); earlier migrations of this release are not reverted");
                 break;
             }
             if let Err(error) = MigrationExecutor::new(*migration, None).run(&mut connection, Direction::Down).await {
-                report.fail(name, error.to_string());
+                self.report.fail(name, error.to_string());
                 break;
             }
             let comparison = SchemaSnapshot::capture(&mut connection).await?.compare(schema_before);
             if comparison.is_identical() {
-                report.pass(name);
+                self.report.pass(name);
             } else {
-                report.fail(name, format!("schema after down differs from before up: {}", comparison.summary(5)));
+                self.report.fail(name, format!("schema after down differs from before up: {}", comparison.summary(5)));
                 break;
             }
         }
         connection.close().await?;
-        self.server.drop_database(&copy).await
+        self.verifier.server.drop_database(&copy).await
     }
 
     /// An upgrade along one release line must give the target's schema.
-    async fn check_upgrade_along_line(
-        &self,
-        route: &Route,
-        templates: &ReleaseTemplates,
-        report: &mut VerificationReport,
-    ) -> Result<(), Error> {
+    async fn check_upgrade_along_line(&mut self, route: &Route, templates: &ReleaseTemplates) -> Result<(), Error> {
         let context = format!("upgrade {} -> {}", route.from, route.to);
         let (Some(start), Some(target)) = (templates.get(&route.from), templates.get(&route.to)) else {
-            report.warn(&context, "skipped because a release could not be built");
+            self.report.warn(&context, "skipped because a release could not be built");
             return Ok(());
         };
-        let database = self.server.copy(&start.database, &context).await?;
+        let database = self.verifier.server.copy(&start.database, &context).await?;
         if self
-            .apply_migrations_checked(&database, &self.migrations_of(&route.plan.migrations_to_apply), &context, report)
+            .apply_migrations_checked(
+                &database,
+                &self.verifier.migrations_of(&route.plan.migrations_to_apply),
+                &context,
+            )
             .await?
         {
-            let comparison = self.schema_of(&database).await?.compare(&target.schema);
-            report.expect_none(
+            let comparison = self.verifier.schema_of(&database).await?.compare(&target.schema);
+            self.report.expect_none(
                 format!("{context}: schema matches a fresh {}", route.to),
                 if comparison.is_identical() { vec![] } else { vec![comparison.summary(5)] },
             );
             for warning in comparison.column_order_warnings {
-                report.warn(format!("{context}: column order"), warning);
+                self.report.warn(format!("{context}: column order"), warning);
             }
-            self.check_invariants_and_seals(&database, &context, report).await?;
+            self.check_invariants_and_seals(&database, &context).await?;
         }
-        self.server.drop_database(&database).await
+        self.verifier.server.drop_database(&database).await
     }
 
     /// An upgrade from another release line must give the same schema and
     /// data as the target line's own order, starting from the common
     /// ancestor with the same data.
-    async fn check_upgrade_across_lines(
-        &self,
-        route: &Route,
-        templates: &ReleaseTemplates,
-        report: &mut VerificationReport,
-    ) -> Result<(), Error> {
-        let tree = self.catalog.tree();
+    async fn check_upgrade_across_lines(&mut self, route: &Route, templates: &ReleaseTemplates) -> Result<(), Error> {
+        let tree = self.verifier.catalog.tree();
         let context = format!("upgrade {} -> {}", route.from, route.to);
         let common_ancestor = tree.lowest_common_ancestor(route.from, route.to);
         let (Some(ancestor), Some(target)) = (templates.get(&common_ancestor), templates.get(&route.to)) else {
-            report.warn(&context, "skipped because a release could not be built");
+            self.report.warn(&context, "skipped because a release could not be built");
             return Ok(());
         };
         let ancestor_length = tree.lineage(common_ancestor).len();
@@ -629,115 +772,90 @@ impl Verifier {
         // The target line's own order.
         let target_order: Vec<MigrationId> = tree.lineage(route.to)[ancestor_length..].to_vec();
 
-        let through_patch = self.server.copy(&ancestor.database, format!("{context} via {}", route.from)).await?;
-        let along_target = self.server.copy(&ancestor.database, format!("{context} along {}", route.to)).await?;
+        let through_patch =
+            self.verifier.server.copy(&ancestor.database, format!("{context} via {}", route.from)).await?;
+        let along_target =
+            self.verifier.server.copy(&ancestor.database, format!("{context} along {}", route.to)).await?;
         let patch_ok =
-            self.apply_migrations_checked(&through_patch, &self.migrations_of(&patch_order), &context, report).await?;
+            self.apply_migrations_checked(&through_patch, &self.verifier.migrations_of(&patch_order), &context).await?;
         let target_ok = self
             .apply_migrations_checked(
                 &along_target,
-                &self.migrations_of(&target_order),
+                &self.verifier.migrations_of(&target_order),
                 &format!("{context} (reference)"),
-                report,
             )
             .await?;
 
         if patch_ok && target_ok {
-            let patched = self.snapshot(&through_patch).await?;
-            let reference = self.snapshot(&along_target).await?;
-            report.expect_none(
+            let patched = self.verifier.snapshot(&through_patch).await?;
+            let reference = self.verifier.snapshot(&along_target).await?;
+            self.report.expect_none(
                 format!("{context}: same schema and data as {}'s own order (from {common_ancestor})", route.to),
                 patched.differences(&reference),
             );
             let comparison = patched.schema.compare(&target.schema);
-            report.expect_none(
+            self.report.expect_none(
                 format!("{context}: schema matches a fresh {}", route.to),
                 if comparison.is_identical() { vec![] } else { vec![comparison.summary(5)] },
             );
-            self.check_invariants_and_seals(&through_patch, &context, report).await?;
+            self.check_invariants_and_seals(&through_patch, &context).await?;
         }
-        self.server.drop_database(&through_patch).await?;
-        self.server.drop_database(&along_target).await
+        self.verifier.server.drop_database(&through_patch).await?;
+        self.verifier.server.drop_database(&along_target).await
     }
 
     /// Crash every phased migration at several points, then resume or abort.
-    async fn check_crashes(&self, templates: &ReleaseTemplates, report: &mut VerificationReport) -> Result<(), Error> {
-        let tree = self.catalog.tree();
-        for migration in self.catalog.migrations() {
+    /// Warn that the crash checks of the resumable or abortable migrations
+    /// among `migrations` did not run.
+    fn skip_crash_checks(&mut self, migrations: &[MigrationId], reason: &str) {
+        for migration in self.verifier.migrations_of(migrations) {
             let mode = migration.mode(Direction::Up);
-            if !mode.is_resumable() && !mode.is_abortable() {
-                continue;
+            if mode.is_resumable() || mode.is_abortable() {
+                self.report.warn(format!("crash {}", migration.id), format!("skipped because {reason}"));
             }
-            let release = tree.release(migration.release);
-            let context = format!("crash {}", migration.id);
-            let start = match release.parent {
-                Some(parent) => match templates.get(&parent) {
-                    Some(template) => self.server.copy(&template.database, format!("{context} start")).await?,
-                    None => {
-                        report.warn(&context, "skipped because the parent release could not be built");
-                        continue;
-                    }
-                },
-                None => self.server.create_empty(format!("{context} start")).await?,
-            };
-            let position =
-                release.migrations.iter().position(|id| *id == migration.id).expect("migration belongs to its release");
-            if !self
-                .apply_migrations_checked(
-                    &start,
-                    &self.migrations_of(&release.migrations[..position]),
-                    &context,
-                    report,
-                )
-                .await?
-            {
-                self.server.drop_database(&start).await?;
-                continue;
-            }
-            let state_before = self.snapshot(&start).await?;
-
-            let uninterrupted = self.server.copy(&start, format!("{context} reference")).await?;
-            let mut connection = self.connect(&uninterrupted).await?;
-            let reference_result = MigrationExecutor::new(*migration, None).run(&mut connection, Direction::Up).await;
-            connection.close().await?;
-            let reference = self.snapshot(&uninterrupted).await?;
-            self.server.drop_database(&uninterrupted).await?;
-            if let Err(error) = reference_result {
-                report.fail(&context, format!("the migration fails even without a crash: {error}"));
-                self.server.drop_database(&start).await?;
-                continue;
-            }
-
-            let scenario =
-                CrashScenario { migration: *migration, start, uninterrupted: reference, before: state_before };
-            for point in [FaultPoint::AfterPrePhase, FaultPoint::AfterBatch(1), FaultPoint::AfterCodePhase] {
-                if mode.is_resumable() {
-                    self.crash_then(&scenario, CrashCheck { point, recovery: CrashRecovery::Resume }, report).await?;
-                }
-                if mode.is_abortable() {
-                    self.crash_then(&scenario, CrashCheck { point, recovery: CrashRecovery::Abort }, report).await?;
-                }
-            }
-            self.server.drop_database(&scenario.start).await?;
         }
-        Ok(())
+    }
+
+    /// Crash `migration` at each fault point and recover, on copies of
+    /// `start` (the database right before it), which is dropped afterwards.
+    async fn check_crashes(&mut self, migration: &Migration, start: ScratchDatabase) -> Result<(), Error> {
+        let mode = migration.mode(Direction::Up);
+        let context = format!("crash {}", migration.id);
+        let state_before = self.verifier.snapshot(&start).await?;
+
+        let uninterrupted = self.verifier.server.copy(&start, format!("{context} reference")).await?;
+        let mut connection = self.verifier.connect(&uninterrupted).await?;
+        let reference_result = MigrationExecutor::new(*migration, None).run(&mut connection, Direction::Up).await;
+        connection.close().await?;
+        let reference = self.verifier.snapshot(&uninterrupted).await?;
+        self.verifier.server.drop_database(&uninterrupted).await?;
+        if let Err(error) = reference_result {
+            self.report.fail(&context, format!("the migration fails even without a crash: {error}"));
+            return self.verifier.server.drop_database(&start).await;
+        }
+
+        let scenario = CrashScenario { migration: *migration, start, uninterrupted: reference, before: state_before };
+        for point in [FaultPoint::AfterPrePhase, FaultPoint::AfterBatch(1), FaultPoint::AfterCodePhase] {
+            if mode.is_resumable() {
+                self.crash_then(&scenario, CrashCheck { point, recovery: CrashRecovery::Resume }).await?;
+            }
+            if mode.is_abortable() {
+                self.crash_then(&scenario, CrashCheck { point, recovery: CrashRecovery::Abort }).await?;
+            }
+        }
+        self.verifier.server.drop_database(&scenario.start).await
     }
 
     /// Crash the scenario's migration on a copy of its start database as
     /// `check` says, recover, and compare with what recovery must give.
-    async fn crash_then(
-        &self,
-        scenario: &CrashScenario,
-        check: CrashCheck,
-        report: &mut VerificationReport,
-    ) -> Result<(), Error> {
+    async fn crash_then(&mut self, scenario: &CrashScenario, check: CrashCheck) -> Result<(), Error> {
         let migration = &scenario.migration;
         let CrashCheck { point, recovery } = check;
         let expected = scenario.expected_after(recovery);
         let name = format!("crash {} at {point:?}, then {recovery}", migration.id);
-        let database = self.server.copy(&scenario.start, &name).await?;
+        let database = self.verifier.server.copy(&scenario.start, &name).await?;
         let injector = Arc::new(FaultInjector::fail_at(migration.id, Direction::Up, point));
-        let mut connection = self.connect(&database).await?;
+        let mut connection = self.verifier.connect(&database).await?;
         let crashed =
             MigrationExecutor::new(*migration, Some(injector.clone())).run(&mut connection, Direction::Up).await;
 
@@ -757,108 +875,13 @@ impl Verifier {
 
         match outcome {
             None => {} // The crash point was never reached (e.g. no batches without data).
-            Some(Err(message)) => report.fail(&name, message),
+            Some(Err(message)) => self.report.fail(&name, message),
             Some(Ok(())) => {
-                let recovered = self.snapshot(&database).await?;
-                report.expect_none(&name, recovered.differences(expected));
+                let recovered = self.verifier.snapshot(&database).await?;
+                self.report.expect_none(&name, recovered.differences(expected));
             }
         }
-        self.server.drop_database(&database).await
-    }
-
-    /// Prove that a squash draft gives the same schema and data as the
-    /// development migrations it replaces, and that its down files restore the
-    /// base schema.
-    pub async fn verify_squash(&self, draft: &ExecutableSquash) -> Result<VerificationReport, Error> {
-        let mut report = VerificationReport::default();
-        let tree = self.catalog.tree();
-        let templates = self.build_templates(tree.path_from_root(draft.base_release), &mut report).await?;
-        let Some(base) = templates.get(&draft.base_release) else {
-            report.fail("squash", format!("{} could not be built", draft.base_release));
-            return Ok(report);
-        };
-
-        let original = self.server.copy(&base.database, "squash: original development migrations").await?;
-        let squashed = self.server.copy(&base.database, "squash: draft migrations").await?;
-        let draft_migrations = &draft.migrations;
-        let original_ok = self
-            .apply_migrations_checked(
-                &original,
-                &self.migrations_of(&draft.replaced_migrations),
-                "squash: original",
-                &mut report,
-            )
-            .await?;
-        let squashed_ok =
-            self.apply_migrations_checked(&squashed, draft_migrations, "squash: draft", &mut report).await?;
-
-        if original_ok && squashed_ok {
-            let expected = self.snapshot(&original).await?;
-            let actual = self.snapshot(&squashed).await?;
-            report.expect_none(
-                "squash draft gives the same schema and data as the development migrations",
-                actual.differences(&expected),
-            );
-
-            if draft_migrations.iter().all(Migration::is_reversible) {
-                let mut connection = self.connect(&squashed).await?;
-                let mut problems = Vec::new();
-                for migration in draft_migrations.iter().rev() {
-                    if let Err(error) =
-                        MigrationExecutor::new(*migration, None).run(&mut connection, Direction::Down).await
-                    {
-                        problems.push(error.to_string());
-                        break;
-                    }
-                }
-                if problems.is_empty() {
-                    let comparison = SchemaSnapshot::capture(&mut connection).await?.compare(&base.schema);
-                    if !comparison.is_identical() {
-                        problems.push(format!(
-                            "schema after reverting the draft differs from {}: {}",
-                            draft.base_release,
-                            comparison.summary(5)
-                        ));
-                    }
-                }
-                connection.close().await?;
-                report.expect_none("squash draft reverts to the base release schema", problems);
-            }
-        }
-        self.server.drop_database(&original).await?;
-        self.server.drop_database(&squashed).await?;
-        Ok(report)
-    }
-
-    /// Record `runner`'s database as being exactly at `release`, after
-    /// checking that its schema matches a fresh build of that release. Used
-    /// after a squash, for databases that ran the replaced development migrations.
-    pub async fn stamp(&self, runner: &Runner, release: &str) -> Result<SchemaComparison, Error> {
-        let release = runner
-            .catalog()
-            .find_release(release)
-            .ok_or_else(|| Error::refused(format!("unknown release `{release}`")))?;
-        let mut report = VerificationReport::default();
-        let templates = self.build_templates(self.catalog.tree().path_from_root(release), &mut report).await?;
-        let template = templates.get(&release).ok_or_else(|| {
-            let failures: Vec<String> =
-                report.failures().map(|check| format!("{}: {:?}", check.name, check.outcome)).collect();
-            Error::Verification(format!("could not build {release}: {}", failures.join("; ")))
-        })?;
-
-        let mut connection = PgConnection::connect_with(runner.connect_options()).await?;
-        let actual = SchemaSnapshot::capture(&mut connection).await?;
-        connection.close().await?;
-
-        let comparison = template.schema.compare(&actual);
-        if !comparison.is_identical() {
-            return Err(Error::refused(format!(
-                "the database schema differs from a fresh {release}, not stamping: {}",
-                comparison.summary(10)
-            )));
-        }
-        runner.write_stamp(release).await?;
-        Ok(comparison)
+        self.verifier.server.drop_database(&database).await
     }
 }
 

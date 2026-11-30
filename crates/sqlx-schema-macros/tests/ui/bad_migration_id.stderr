@@ -1,5 +1,5 @@
-error: migrations directory has problems:
-         - migration id `R1-Create-Person` may only contain lowercase letters, digits and `_`
+error: the migrations have problems:
+         - fixtures/bad_migration_id/migrations/dev/R1-Create-Person: migration id `R1-Create-Person` has no `_` between its prefix and description (naming = "sequence" expects e.g. `0012_add_phone`)
 
  --> tests/ui/bad_migration_id.rs:2:24
   |

@@ -1,0 +1,12 @@
+error: the migrations have problems:
+         - fixtures/malformed_settings_file/sqlx-schema.toml: `naming` must be "sequence" or "timestamp"
+         - fixtures/malformed_settings_file/sqlx-schema.toml: [releases.R1] `parent` must be a string
+         - fixtures/malformed_settings_file/sqlx-schema.toml: releases `R1` and `r1` differ only in case, which some systems cannot tell apart
+         - fixtures/malformed_settings_file/sqlx-schema.toml: [development] needs a `parent`: the release the development migrations build on
+
+ --> tests/ui/malformed_settings_file.rs:2:24
+  |
+2 | const MIGRATIONS: () = sqlx_schema_macros::embed_migrations!("fixtures/malformed_settings_file");
+  |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the macro `sqlx_schema_macros::embed_migrations` (in Nightly builds, run with -Z macro-backtrace for more info)

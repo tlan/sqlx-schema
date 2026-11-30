@@ -1,0 +1,10 @@
+error: the migrations have problems:
+         - fixtures/unknown_release_folder/migrations/rel/R9 is not the folder of a release in fixtures/unknown_release_folder/sqlx-schema.toml
+         - fixtures/unknown_release_folder/migrations/dev/12_short: migration id `12_short` needs a prefix of at least 4 digits (naming = "sequence" expects e.g. `0012_add_phone`)
+
+ --> tests/ui/unknown_release_folder.rs:3:24
+  |
+3 | const MIGRATIONS: () = sqlx_schema_macros::embed_migrations!("fixtures/unknown_release_folder");
+  |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the macro `sqlx_schema_macros::embed_migrations` (in Nightly builds, run with -Z macro-backtrace for more info)

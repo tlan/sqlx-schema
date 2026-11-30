@@ -1,0 +1,67 @@
+# The example's migration set, read by sqlx_schema::catalog!() at
+# compile time. Each release's migrations are in migrations/rel/<release>/,
+# the unreleased ones in migrations/dev/, each folder in the order of the
+# ids' numbers.
+#
+#   R1 ── R1p1 ── R1p2 ─┬── R1p3                      (patch released after R2)
+#                       └── R2 ── R2p1 ── R3 ── development
+
+naming = "sequence"
+migrations_binary = "example-migrations"
+
+# Releases in the order they were released, each with the checksum of every
+# migration it added, recorded when it was cut: a build whose released
+# migrations no longer match refuses to run, so change a released migration
+# only through a new migration.
+[releases.R1]
+[releases.R1.checksums]
+0001_create_person = "75f564332aadf9a70e45902cda1c23685b45d290887ccd7a4556f238b9ed49b4"
+
+[releases.R1p1]
+parent = "R1"
+[releases.R1p1.checksums]
+0002_add_email = "4cb9850619043f848e212648c80d7e3c6c260d1fb82b0dea76c6da59ea764805"
+
+[releases.R1p2]
+parent = "R1p1"
+[releases.R1p2.checksums]
+0003_email_index = "bf4e2d1322ecc0901e5b8cc7a53837adc7847f647c0b4a3e16c97832c4ddefb0"
+
+[releases.R2]
+parent = "R1p2"
+[releases.R2.checksums]
+0004_split_name = "9c56c92beab1b2492a2da876545b598489692c467892d97d9fc6a1bb6ed464f9"
+0005_normalize_names = "1a87300c6fdebabeab859a68d8bf12c67dcd04947331ac956321db5e0190ff16"
+0006_document_whitespace = "0413e7d4a45d265d693daac5e462d7788955a53847e4cf1a36bb6a2f60d4b23a"
+
+# A fix released on the R1 line after R2 shipped.
+[releases.R1p3]
+parent = "R1p2"
+[releases.R1p3.checksums]
+0007_lowercase_email = "d9ad63606c2c59cfbd782f818b6419fc29e2e3c457f466e724d40e87fde6c3d4"
+
+# The same fix forward-ported to the R2 line.
+[releases.R2p1]
+parent = "R2"
+[releases.R2p1.checksums]
+0008_lowercase_email = "d9ad63606c2c59cfbd782f818b6419fc29e2e3c457f466e724d40e87fde6c3d4"
+
+[releases.R3]
+parent = "R2p1"
+[releases.R3.checksums]
+0009_display_name_index = "d330b43ac059494efb9d352baaf3fbf773b6bb9a04d65c4b0b326b7f10ceab40"
+
+# The unreleased work (migrations/dev/) builds on the main head.
+[development]
+parent = "R3"
+
+# Dependencies the SQL files do not show.
+[dependencies]
+0005_normalize_names = [
+    { on = "0004_split_name", reason = "the Rust code (NormalizeNames) reads and rewrites person.first_name and last_name, which 0004 creates and fills" },
+]
+
+# A database coming from R1p3 already has the fix, so it never runs the
+# forward-port.
+[satisfies]
+0008_lowercase_email = "0007_lowercase_email"

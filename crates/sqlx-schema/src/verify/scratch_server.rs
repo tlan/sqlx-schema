@@ -27,8 +27,10 @@ const NAME_PREFIX: &str = "migration_verify_";
 /// UUIDv7 in the name, i.e. from the clock of the machine that ran it.
 const LEFTOVER_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Where verification databases are created.
-#[derive(Clone, Debug)]
+/// Where verification databases are created. `Debug` never shows the
+/// password.
+#[derive(Clone)]
+#[non_exhaustive]
 pub enum ScratchServerSource {
     /// An existing server. `administration` connects to a maintenance
     /// database such as `postgres` with a role that may create databases.
@@ -39,9 +41,24 @@ pub enum ScratchServerSource {
         /// same server and role.
         administration: Box<PgConnectOptions>,
     },
-    /// Start an embedded PostgreSQL for the duration of the run.
+    /// Start an embedded PostgreSQL for the duration of the run. For tests
+    /// only: enable the `embedded` feature in `[dev-dependencies]`, never in a
+    /// crate that is deployed.
     #[cfg(feature = "embedded")]
     Embedded(EmbeddedServerSettings),
+}
+
+impl std::fmt::Debug for ScratchServerSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ScratchServerSource::Existing { administration } => formatter
+                .debug_struct("Existing")
+                .field("administration", &crate::connection::Redacted(administration))
+                .finish(),
+            #[cfg(feature = "embedded")]
+            ScratchServerSource::Embedded(settings) => formatter.debug_tuple("Embedded").field(settings).finish(),
+        }
+    }
 }
 
 /// A scratch database created by [`ScratchServer`].
@@ -67,6 +84,17 @@ pub struct ScratchServer {
 
 fn quote_identifier(identifier: &str) -> String {
     format!("\"{}\"", identifier.replace('"', "\"\""))
+}
+
+impl std::fmt::Debug for ScratchServer {
+    /// The server, without the password.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ScratchServer")
+            .field("administration", &crate::connection::Redacted(&self.administration))
+            .field("name_prefix", &self.name_prefix)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ScratchServer {
@@ -163,7 +191,7 @@ impl ScratchServer {
     }
 
     fn remember(&self, name: &str) {
-        self.created.lock().expect("lock poisoned").push(name.to_owned());
+        self.created.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(name.to_owned());
     }
 
     /// Create a private base database, run `setup_sql` in it (e.g.
@@ -214,7 +242,7 @@ impl ScratchServer {
     /// Drop `database`, terminating sessions still connected to it.
     pub async fn drop_database(&self, database: &ScratchDatabase) -> Result<(), Error> {
         self.drop_database_named(&database.name).await?;
-        self.created.lock().expect("lock poisoned").retain(|name| name != &database.name);
+        self.created.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|name| name != &database.name);
         Ok(())
     }
 
@@ -231,7 +259,8 @@ impl ScratchServer {
     /// Drop every database this server created, and stop an embedded server.
     /// Keeps going after a failure and reports every one.
     pub async fn shutdown(self) -> Result<(), Error> {
-        let names: Vec<String> = self.created.lock().expect("lock poisoned").drain(..).collect();
+        let names: Vec<String> =
+            self.created.lock().unwrap_or_else(std::sync::PoisonError::into_inner).drain(..).collect();
         let mut failures = Vec::new();
         for name in names {
             if let Err(error) = self.drop_database_named(&name).await {

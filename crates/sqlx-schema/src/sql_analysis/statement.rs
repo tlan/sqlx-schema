@@ -634,8 +634,7 @@ impl StatementAnalysis {
                     SqlObject::Constraint { table: table.clone(), name: new_name },
                 )
             };
-            let table_object =
-                relation_object(rename.relation_type, table).unwrap_or_else(|| SqlObject::Table(old_table(&old)));
+            let table_object = relation_object(rename.relation_type, table.clone()).unwrap_or(SqlObject::Table(table));
             self.define(table_object, Change::Alter);
             self.define(old, Change::Rename);
             self.define(new, Change::Create);
@@ -643,9 +642,9 @@ impl StatementAnalysis {
         }
         if let Some(table) = relation
             && let Some(old) = relation_object(rename_type, table.clone())
+            && let Some(new) =
+                relation_object(rename_type, QualifiedName { schema: table.schema, name: new_name.clone() })
         {
-            let renamed = QualifiedName { schema: table.schema, name: new_name };
-            let new = relation_object(rename_type, renamed).expect("same kind as the old name");
             self.define(old, Change::Rename);
             self.define(new, Change::Create);
             return Ok(());
@@ -850,10 +849,6 @@ fn relation_object(object_type: i32, name: QualifiedName) -> Option<SqlObject> {
         ObjectType::ObjectType => Some(SqlObject::Type(name)),
         _ => None,
     }
-}
-
-fn old_table(object: &SqlObject) -> QualifiedName {
-    object.owning_table().cloned().expect("columns and constraints have a table")
 }
 
 /// The objects named in a DROP or COMMENT of `object_type`, or `None` when

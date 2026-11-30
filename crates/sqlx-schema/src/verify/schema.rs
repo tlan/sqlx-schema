@@ -56,6 +56,7 @@ impl fmt::Display for TableName {
 
 /// One object that differs between two snapshots.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SchemaDifference {
     /// The object's key, e.g. `column public.person.email`.
     pub object: String,
@@ -79,6 +80,7 @@ impl fmt::Display for SchemaDifference {
 
 /// Result of comparing two snapshots.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct SchemaComparison {
     /// Objects missing from one side or defined differently.
     pub differences: Vec<SchemaDifference>,
@@ -95,7 +97,14 @@ impl SchemaComparison {
 
     /// The first few differences, for messages.
     pub fn summary(&self, limit: usize) -> String {
-        let mut lines: Vec<String> = self.differences.iter().take(limit).map(ToString::to_string).collect();
+        // Object names come from the database: whoever can create objects
+        // chooses them, terminal escapes included.
+        let mut lines: Vec<String> = self
+            .differences
+            .iter()
+            .take(limit)
+            .map(|difference| crate::error::printable(&difference.to_string()))
+            .collect();
         if self.differences.len() > limit {
             lines.push(format!("... and {} more", self.differences.len() - limit));
         }
@@ -137,8 +146,10 @@ impl SchemaSnapshot {
         Ok(snapshot)
     }
 
-    fn is_bookkeeping(table: &str) -> bool {
-        table == STATE_TABLE || table == EVENT_LOG_TABLE
+    /// The framework's own tables (in `public` only: an application table
+    /// of the same name in another schema is compared like any other).
+    fn is_bookkeeping(schema: &str, table: &str) -> bool {
+        schema == "public" && (table == STATE_TABLE || table == EVENT_LOG_TABLE)
     }
 
     fn insert(&mut self, object: String, definition: String) {
@@ -236,7 +247,7 @@ impl SchemaSnapshot {
         );
         let rows: Vec<(String, String, String)> =
             sqlx::query_as(sqlx::AssertSqlSafe(query)).fetch_all(&mut *connection).await?;
-        for (schema, name, kind) in rows.into_iter().filter(|row| !Self::is_bookkeeping(&row.1)) {
+        for (schema, name, kind) in rows.into_iter().filter(|row| !Self::is_bookkeeping(&row.0, &row.1)) {
             self.insert(format!("table {schema}.{name}"), kind);
         }
         Ok(())
@@ -258,7 +269,7 @@ impl SchemaSnapshot {
         );
         let rows: Vec<ColumnRow> = sqlx::query_as(sqlx::AssertSqlSafe(query)).fetch_all(&mut *connection).await?;
         for (schema, table, column, data_type, not_null, default, identity, generated, collation) in rows {
-            if Self::is_bookkeeping(&table) {
+            if Self::is_bookkeeping(&schema, &table) {
                 continue;
             }
             let definition = format!(
@@ -285,7 +296,7 @@ impl SchemaSnapshot {
         );
         let rows: Vec<(String, String, String, String)> =
             sqlx::query_as(sqlx::AssertSqlSafe(query)).fetch_all(&mut *connection).await?;
-        for (schema, table, name, definition) in rows.into_iter().filter(|row| !Self::is_bookkeeping(&row.1)) {
+        for (schema, table, name, definition) in rows.into_iter().filter(|row| !Self::is_bookkeeping(&row.0, &row.1)) {
             self.insert(format!("constraint {schema}.{table}.{name}"), definition);
         }
         Ok(())
@@ -298,7 +309,7 @@ impl SchemaSnapshot {
         )
         .fetch_all(&mut *connection)
         .await?;
-        for (schema, _table, name, definition) in rows.into_iter().filter(|row| !Self::is_bookkeeping(&row.1)) {
+        for (schema, _table, name, definition) in rows.into_iter().filter(|row| !Self::is_bookkeeping(&row.0, &row.1)) {
             self.insert(format!("index {schema}.{name}"), definition);
         }
         Ok(())
@@ -435,5 +446,17 @@ impl SchemaSnapshot {
             })
             .collect();
         SchemaComparison { differences, column_order_warnings }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_public_state_tables_are_skipped() {
+        assert!(SchemaSnapshot::is_bookkeeping("public", "migration_state"));
+        assert!(!SchemaSnapshot::is_bookkeeping("app", "migration_state"));
+        assert!(!SchemaSnapshot::is_bookkeeping("public", "person"));
     }
 }

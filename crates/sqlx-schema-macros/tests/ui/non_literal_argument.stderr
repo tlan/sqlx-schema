@@ -1,4 +1,4 @@
-error: expected a string literal path, e.g. embed_migrations!("migrations")
+error: expected nothing, or the folder of the migration set as a string literal, e.g. embed_migrations!() or embed_migrations!("db")
  --> tests/ui/non_literal_argument.rs:4:22
   |
 4 | const CONSTANT: () = sqlx_schema_macros::embed_migrations!(PATH);
@@ -6,7 +6,7 @@ error: expected a string literal path, e.g. embed_migrations!("migrations")
   |
   = note: this error originates in the macro `sqlx_schema_macros::embed_migrations` (in Nightly builds, run with -Z macro-backtrace for more info)
 
-error: expected a string literal path, e.g. embed_migrations!("migrations")
+error: expected nothing, or the folder of the migration set as a string literal, e.g. embed_migrations!() or embed_migrations!("db")
  --> tests/ui/non_literal_argument.rs:5:26
   |
 5 | const NESTED_MACRO: () = sqlx_schema_macros::embed_migrations!(concat!("migr", "ations"));
@@ -14,7 +14,7 @@ error: expected a string literal path, e.g. embed_migrations!("migrations")
   |
   = note: this error originates in the macro `sqlx_schema_macros::embed_migrations` (in Nightly builds, run with -Z macro-backtrace for more info)
 
-error: expected a string literal path, e.g. embed_migrations!("migrations")
+error: expected nothing, or the folder of the migration set as a string literal, e.g. embed_migrations!() or embed_migrations!("db")
  --> tests/ui/non_literal_argument.rs:6:26
   |
 6 | const TWO_LITERALS: () = sqlx_schema_macros::embed_migrations!("migrations", "more");
@@ -22,7 +22,7 @@ error: expected a string literal path, e.g. embed_migrations!("migrations")
   |
   = note: this error originates in the macro `sqlx_schema_macros::embed_migrations` (in Nightly builds, run with -Z macro-backtrace for more info)
 
-error: expected a string literal path, e.g. embed_migrations!("migrations")
+error: expected nothing, or the folder of the migration set as a string literal, e.g. embed_migrations!() or embed_migrations!("db")
  --> tests/ui/non_literal_argument.rs:7:20
   |
 7 | const NUMBER: () = sqlx_schema_macros::embed_migrations!(7);
@@ -30,26 +30,18 @@ error: expected a string literal path, e.g. embed_migrations!("migrations")
   |
   = note: this error originates in the macro `sqlx_schema_macros::embed_migrations` (in Nightly builds, run with -Z macro-backtrace for more info)
 
-error: expected a string literal path, e.g. embed_migrations!("migrations")
- --> tests/ui/non_literal_argument.rs:8:21
+error: expected nothing, or the folder of the migration set as a string literal, e.g. embed_migrations!() or embed_migrations!("db")
+ --> tests/ui/non_literal_argument.rs:8:24
   |
-8 | const NOTHING: () = sqlx_schema_macros::embed_migrations!();
-  |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  |
-  = note: this error originates in the macro `sqlx_schema_macros::embed_migrations` (in Nightly builds, run with -Z macro-backtrace for more info)
-
-error: expected a string literal path, e.g. embed_migrations!("migrations")
- --> tests/ui/non_literal_argument.rs:9:24
-  |
-9 | const RAW_STRING: () = sqlx_schema_macros::embed_migrations!(r"migrations");
+8 | const RAW_STRING: () = sqlx_schema_macros::embed_migrations!(r"migrations");
   |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
   |
   = note: this error originates in the macro `sqlx_schema_macros::embed_migrations` (in Nightly builds, run with -Z macro-backtrace for more info)
 
-error: expected a string literal path, e.g. embed_migrations!("migrations")
-  --> tests/ui/non_literal_argument.rs:10:20
-   |
-10 | const ESCAPE: () = sqlx_schema_macros::embed_migrations!("migra\tions");
-   |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-   |
-   = note: this error originates in the macro `sqlx_schema_macros::embed_migrations` (in Nightly builds, run with -Z macro-backtrace for more info)
+error: expected nothing, or the folder of the migration set as a string literal, e.g. embed_migrations!() or embed_migrations!("db")
+ --> tests/ui/non_literal_argument.rs:9:20
+  |
+9 | const ESCAPE: () = sqlx_schema_macros::embed_migrations!("migra\tions");
+  |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the macro `sqlx_schema_macros::embed_migrations` (in Nightly builds, run with -Z macro-backtrace for more info)

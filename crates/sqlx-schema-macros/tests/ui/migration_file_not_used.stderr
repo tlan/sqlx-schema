@@ -1,0 +1,9 @@
+error: the migrations have problems:
+         - migration 0001_create_person: migration.toml is no longer used; declare dependencies in the settings file's [dependencies] and backport copies in its [copies]
+
+ --> tests/ui/migration_file_not_used.rs:2:24
+  |
+2 | const MIGRATIONS: () = sqlx_schema_macros::embed_migrations!("fixtures/migration_file_not_used");
+  |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the macro `sqlx_schema_macros::embed_migrations` (in Nightly builds, run with -Z macro-backtrace for more info)

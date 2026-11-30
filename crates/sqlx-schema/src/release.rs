@@ -86,6 +86,12 @@ impl ReleaseDefinition {
             migrations,
         }
     }
+
+    /// The unreleased work of a project that has no release yet: the only
+    /// release of its catalog, building on an empty database.
+    pub const fn first_development(migrations: &'static [&'static str]) -> Self {
+        ReleaseDefinition { name: DEVELOPMENT_RELEASE, parent: None, kind: ReleaseKind::Development, migrations }
+    }
 }
 
 /// Declares that once `applied_migration` has run, `makes_unnecessary` must not
@@ -97,6 +103,52 @@ pub struct Satisfies {
     pub applied_migration: &'static str,
     /// The migration that is then skipped by every upgrade.
     pub makes_unnecessary: &'static str,
+}
+
+/// The checksum recorded for a released migration in the settings file
+/// (`[releases.<release>.checksums]`) when its release was cut (64 lowercase hex digits, as
+/// [`MigrationChecksum::to_hex`](crate::MigrationChecksum::to_hex) gives it).
+#[derive(Clone, Copy, Debug)]
+pub struct ReleasedChecksum {
+    /// The released migration.
+    pub migration: &'static str,
+    /// Its checksum when it was released.
+    pub checksum: &'static str,
+}
+
+/// What a squashed (or baseline) migration replaced, from the settings
+/// file's `[squashed]`: a database that ran exactly the replaced migrations,
+/// in those versions, is treated as having run `migration`.
+///
+/// A record outlives its migration when a later squash replaces that
+/// migration too: it stays, so a database that ran the first squash's
+/// originals is followed through both squashes. It then has `checksum`
+/// (named records), or `migration` is the migration's
+/// [`migration_token`](crate::migration_token) (`hash` records, which name
+/// nothing).
+#[derive(Clone, Copy, Debug)]
+pub struct Squashed {
+    /// The migration that replaced others (or, for a `hash` record that
+    /// outlived its migration, that migration's token).
+    pub migration: &'static str,
+    /// What it replaced.
+    pub replaced: ReplacedSet,
+    /// For a named record: the fingerprint of everything its squash
+    /// replaced (a `hash` record's value is that fingerprint).
+    pub squash: Option<&'static str>,
+    /// For a named record that outlived its migration: that migration's checksum.
+    pub checksum: Option<&'static str>,
+}
+
+/// The migrations a [`Squashed`] migration replaced.
+#[derive(Clone, Copy, Debug)]
+pub enum ReplacedSet {
+    /// Their [`fingerprint`](crate::migration::fingerprint): reveals nothing
+    /// about them. Matches only when they are all the database's unknown
+    /// migrations.
+    Hash(&'static str),
+    /// Each of them with its checksum.
+    Migrations(&'static [ReleasedChecksum]),
 }
 
 /// A release in the resolved tree.
@@ -127,7 +179,7 @@ pub struct ReleaseTree {
 
 impl ReleaseTree {
     /// Build the tree, collecting every structural problem.
-    pub(crate) fn build(definitions: &[ReleaseDefinition]) -> Result<Self, Vec<String>> {
+    pub(crate) fn build(definitions: &[ReleaseDefinition]) -> Result<Self, Problems> {
         let mut builder = ReleaseTreeBuilder::default();
         builder.declare(definitions);
         let root = builder.single("root release (without parent)", |release| release.parent.is_none());
@@ -140,7 +192,7 @@ impl ReleaseTree {
             (Some(root), Some(development)) if problems.is_empty() => {
                 Ok(ReleaseTree { releases, index_by_name, root, development })
             }
-            _ => Err(problems.into_vec()),
+            _ => Err(problems),
         }
     }
 
@@ -174,9 +226,15 @@ impl ReleaseTree {
         self.development
     }
 
-    /// The newest release of this branch: the parent of `development`.
+    /// The newest release of this branch: the parent of `development`, or
+    /// development itself before the first release.
     pub fn main_head(&self) -> ReleaseName {
-        self.release(self.development).parent.expect("validated: development has a parent")
+        self.release(self.development).parent.unwrap_or(self.development)
+    }
+
+    /// Whether a release has been cut (development builds on one).
+    pub fn has_releases(&self) -> bool {
+        self.release(self.development).parent.is_some()
     }
 
     /// Releases from the root down to `name`, inclusive.
@@ -209,7 +267,8 @@ impl ReleaseTree {
             .into_iter()
             .rev()
             .find(|release| second_path.contains(release))
-            .expect("all releases share the root")
+            // Every release descends from the root.
+            .unwrap_or(self.root)
     }
 
     /// Releases ordered so every parent comes before its children.
@@ -314,6 +373,21 @@ impl ReleaseTreeBuilder {
                 current = self.index_by_name.get(&parent).and_then(|index| self.releases[*index].parent);
             }
         }
+    }
+}
+
+impl fmt::Display for ReleaseTree {
+    /// `releases (main head: R3):`, then one line per release: its parent
+    /// and migrations.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "releases (main head: {}):", self.main_head())?;
+        for release in self.releases() {
+            let kind = if release.kind == ReleaseKind::Development { " (unreleased)" } else { "" };
+            let parent = release.parent.map_or_else(|| "-".to_owned(), |parent| parent.to_string());
+            let migrations: Vec<&str> = release.migrations.iter().map(|migration| migration.as_str()).collect();
+            write!(formatter, "\n  {}{kind}  parent {parent}  migrations: {}", release.name, migrations.join(", "))?;
+        }
+        Ok(())
     }
 }
 

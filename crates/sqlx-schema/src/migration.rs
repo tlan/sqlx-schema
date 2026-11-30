@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use crate::migration_code::MigrationCode;
 use crate::release::ReleaseName;
 
-/// Stable identifier of a migration: its directory name, e.g. `r2_0001_split_name`.
+/// Stable identifier of a migration: its directory name, e.g. `0004_split_name`.
 ///
 /// Stored in the state table, so it must never change once a migration has
 /// shipped.
@@ -35,6 +35,15 @@ impl MigrationId {
             && id
                 .chars()
                 .all(|character| character.is_ascii_lowercase() || character.is_ascii_digit() || character == '_')
+    }
+}
+
+/// Lets maps keyed by [`MigrationId`] be searched with the text stored in
+/// the database. Consistent with the derived `Hash`, `Eq` and `Ord`, which
+/// all use the id's text alone.
+impl std::borrow::Borrow<str> for MigrationId {
+    fn borrow(&self) -> &str {
+        self.0
     }
 }
 
@@ -88,6 +97,7 @@ impl fmt::Display for Direction {
 
 /// The last phase of a direction that committed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Phase {
     /// The pre files committed; the code has not finished.
     PreDone,
@@ -136,6 +146,7 @@ impl fmt::Display for Phase {
 
 /// How one direction of a migration runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ExecutionMode {
     /// Pre files, code and post files in one transaction. A failure rolls
     /// everything back, so there is never anything to resume or abort.
@@ -198,7 +209,7 @@ impl DirectionFiles {
     }
 }
 
-/// A dependency declared in a migration's `migration.toml`: `migration`
+/// A dependency declared in the settings file's `[dependencies]`: `migration`
 /// must run before the one declaring it, for a reason the SQL does not show
 /// (typically the migration's Rust code).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -218,12 +229,12 @@ pub struct EmbeddedMigration {
     pub up: DirectionFiles,
     /// Files of the down direction (empty when the migration is irreversible).
     pub down: DirectionFiles,
-    /// Dependencies declared in its `migration.toml`. Not part of the
+    /// Dependencies declared for it in the settings file. Not part of the
     /// checksum: adding a forgotten dependency to a released migration
     /// changes no SQL.
     pub depends_on: &'static [DeclaredDependency],
-    /// The migration this one is a backport copy of (`copy_of` in its
-    /// `migration.toml`). Without a definition of its own it runs with the
+    /// The migration this one is a backport copy of (in the settings
+    /// file's `[copies]`). Without a definition of its own it runs with the
     /// original's.
     pub copy_of: Option<&'static str>,
 }
@@ -259,18 +270,17 @@ pub struct MigrationDefinition {
     /// migration, and verification fails if a sealed table gets new row versions
     /// without being listed here.
     pub tables_receiving_new_xmin: &'static [&'static str],
+    /// The source text of the migration's code file (`src/migrations/m<id>.rs`),
+    /// which [`catalog!`](crate::catalog) embeds: part of the checksum, so
+    /// editing a released migration's code is refused like editing its SQL.
+    /// `None` for definitions written by hand.
+    pub code_source: Option<&'static str>,
 }
 
 impl MigrationDefinition {
     /// Defaults for `id`: single transaction both ways, no code.
     pub const fn defaults(id: &'static str) -> Self {
-        MigrationDefinition {
-            id,
-            up: ExecutionMode::SingleTransaction,
-            down: ExecutionMode::SingleTransaction,
-            code: None,
-            tables_receiving_new_xmin: &[],
-        }
+        Execution::DEFAULT.definition(id)
     }
 
     /// The execution mode of `direction`.
@@ -291,19 +301,113 @@ impl fmt::Debug for MigrationDefinition {
             .field("down", &self.down)
             .field("has_code", &self.code.is_some())
             .field("tables_receiving_new_xmin", &self.tables_receiving_new_xmin)
+            .field("has_code_source", &self.code_source.is_some())
             .finish()
     }
 }
 
+/// How a migration runs, as its code file says it: the `pub const EXECUTION`
+/// of `src/migrations/m<id>.rs`, which [`catalog!`](crate::catalog) turns
+/// into the migration's [`MigrationDefinition`].
+///
+/// ```no_run
+/// # use sqlx_schema::{Execution, ExecutionMode, MigrationCode, MigrationCodeResult, MigrationContext, async_trait};
+/// # use sqlx_schema::sqlx::PgConnection;
+/// # struct SplitName;
+/// # #[async_trait]
+/// # impl MigrationCode for SplitName {
+/// #     async fn up(&self, _: &mut PgConnection, _: &MigrationContext) -> MigrationCodeResult { Ok(()) }
+/// # }
+/// pub const EXECUTION: Execution = Execution {
+///     up: ExecutionMode::Phased { resumable: true, abortable: true },
+///     code: Some(|| Box::new(SplitName)),
+///     ..Execution::DEFAULT
+/// };
+/// ```
+#[derive(Clone, Copy)]
+pub struct Execution {
+    /// How the up direction runs.
+    pub up: ExecutionMode,
+    /// How the down direction runs.
+    pub down: ExecutionMode,
+    /// The migration's Rust code, run between the pre and post files.
+    pub code: Option<MigrationCodeFactory>,
+    /// See [`MigrationDefinition::tables_receiving_new_xmin`].
+    pub tables_receiving_new_xmin: &'static [&'static str],
+}
+
+impl Execution {
+    /// Single transaction both ways, no code.
+    pub const DEFAULT: Execution = Execution {
+        up: ExecutionMode::SingleTransaction,
+        down: ExecutionMode::SingleTransaction,
+        code: None,
+        tables_receiving_new_xmin: &[],
+    };
+
+    /// The definition of migration `id` running this way (without a code source).
+    pub const fn definition(self, id: &'static str) -> MigrationDefinition {
+        MigrationDefinition {
+            id,
+            up: self.up,
+            down: self.down,
+            code: self.code,
+            tables_receiving_new_xmin: self.tables_receiving_new_xmin,
+            code_source: None,
+        }
+    }
+}
+
+impl fmt::Debug for Execution {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Execution")
+            .field("up", &self.up)
+            .field("down", &self.down)
+            .field("has_code", &self.code.is_some())
+            .field("tables_receiving_new_xmin", &self.tables_receiving_new_xmin)
+            .finish()
+    }
+}
+
+/// The fingerprint of a set of migrations, as a squash records it: SHA-256
+/// over the sorted [`migration_token`]s of the (id, checksum) pairs, as 64
+/// lowercase hex digits. It reveals neither the ids nor the SQL; a database
+/// that ran exactly those migrations, in those versions, has the same
+/// fingerprint.
+pub fn fingerprint<'pair>(migrations: impl IntoIterator<Item = (&'pair str, &'pair str)>) -> String {
+    fingerprint_of_tokens(migrations.into_iter().map(|(id, checksum)| migration_token(id, checksum)))
+}
+
+/// One migration in a version: SHA-256 over its length-prefixed id and
+/// checksum, as 64 lowercase hex digits. A squash record that outlived its
+/// migration (squashed again) and is recorded as `hash` is keyed by it, so
+/// it does not name the migration.
+pub fn migration_token(id: &str, checksum: &str) -> String {
+    sqlx_schema_layout::migration_token(id, checksum)
+}
+
+/// The [`fingerprint`] of a set given as [`migration_token`]s.
+pub(crate) fn fingerprint_of_tokens(tokens: impl IntoIterator<Item = String>) -> String {
+    let mut tokens: Vec<String> = tokens.into_iter().collect();
+    tokens.sort_unstable();
+    let mut hasher = Sha256::new();
+    for token in tokens {
+        hasher.update(token.as_bytes());
+    }
+    hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 /// SHA-256 over a migration's SQL files and how it runs (the execution mode
-/// of each direction, and whether it has Rust code), stored when the
+/// of each direction, whether it has Rust code, and the source of its code
+/// file when [`catalog!`](crate::catalog) embedded one), stored when the
 /// migration is applied so later changes to a shipped migration are
 /// detected: a released migration changed from phased to single-transaction
 /// while a database is half-done in it would otherwise resume the wrong way.
 /// Declared dependencies and `tables_receiving_new_xmin` are not included:
 /// they describe the migration, they do not change what it does.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct MigrationChecksum(pub [u8; 32]);
+pub struct MigrationChecksum([u8; 32]);
 
 impl MigrationChecksum {
     /// The checksum of every file of both directions (names, and contents as
@@ -333,12 +437,25 @@ impl MigrationChecksum {
                 hasher.update(sql.as_bytes());
             }
         }
+        // Last and only when present, so migrations without a code file keep
+        // the checksums they had before code files were covered.
+        if let Some(source) = definition.code_source {
+            let source = sqlx_schema_layout::normalized_sql(source);
+            hasher.update(b"code");
+            hasher.update((source.len() as u64).to_le_bytes());
+            hasher.update(source.as_bytes());
+        }
         MigrationChecksum(hasher.finalize().into())
     }
 
     /// The 32 bytes as stored in `migration_state.checksum`.
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
+    }
+
+    /// The checksum as 64 lowercase hex digits, as the settings file records it.
+    pub fn to_hex(&self) -> String {
+        self.0.iter().map(|byte| format!("{byte:02x}")).collect()
     }
 }
 
@@ -443,5 +560,16 @@ mod tests {
         assert_ne!(MigrationChecksum::of(&sql, &phased), default);
         let described = MigrationDefinition { tables_receiving_new_xmin: &["t"], ..MigrationDefinition::defaults("m") };
         assert_eq!(MigrationChecksum::of(&sql, &described), default, "descriptions do not count");
+    }
+
+    #[test]
+    fn checksum_covers_the_code_file_but_not_its_line_endings() {
+        let sql = files("CREATE TABLE t ();");
+        let with_source =
+            |source| MigrationDefinition { code_source: Some(source), ..MigrationDefinition::defaults("m") };
+        let first = MigrationChecksum::of(&sql, &with_source("fn up() {}\n"));
+        assert_ne!(first, MigrationChecksum::of(&sql, &MigrationDefinition::defaults("m")));
+        assert_ne!(first, MigrationChecksum::of(&sql, &with_source("fn up() { todo!() }\n")));
+        assert_eq!(first, MigrationChecksum::of(&sql, &with_source("fn up() {}\r\n")));
     }
 }
