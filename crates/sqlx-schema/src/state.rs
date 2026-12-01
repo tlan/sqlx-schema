@@ -87,6 +87,13 @@ impl MigrationStateRecord {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum MigrationEvent {
+    /// A statement that runs outside a transaction is about to run (the
+    /// detail names its file): a resume after it repairs what an
+    /// interrupted run left.
+    FileStarted,
+    /// A numbered SQL file committed and more of the direction follows (the
+    /// detail names the file).
+    FileDone,
     /// The pre files of a phased direction committed.
     PreDone,
     /// The code of a phased direction finished.
@@ -109,6 +116,8 @@ impl MigrationEvent {
     /// The value stored in `migration_event_log.event`.
     pub const fn as_str(self) -> &'static str {
         match self {
+            MigrationEvent::FileStarted => "file_started",
+            MigrationEvent::FileDone => "file_done",
             MigrationEvent::PreDone => "pre_done",
             MigrationEvent::CodeDone => "code_done",
             MigrationEvent::Completed => "completed",
@@ -358,7 +367,7 @@ impl DirectionState {
         .bind(self.migration.as_str())
         .bind(self.checksum.as_bytes())
         .bind(self.direction.as_str())
-        .bind(phase.as_str())
+        .bind(phase.stored())
         .bind(new_rid())
         .execute(&mut *connection)
         .await?;
@@ -369,7 +378,7 @@ impl DirectionState {
     pub(crate) async fn advance(&self, connection: &mut PgConnection, phase: Phase) -> Result<(), Error> {
         let result = sqlx::query("UPDATE public.migration_state SET phase = $2 WHERE migration_id = $1")
             .bind(self.migration.as_str())
-            .bind(phase.as_str())
+            .bind(phase.stored())
             .execute(&mut *connection)
             .await?;
         self.expect_row(result.rows_affected(), "advancing the phase")
@@ -421,6 +430,24 @@ impl DirectionState {
         .execute(&mut *connection)
         .await?;
         Ok(())
+    }
+
+    /// Whether the direction's last logged event is [`MigrationEvent::FileStarted`]
+    /// for `file_name`: a run started that file's statement and did not
+    /// record it.
+    pub(crate) async fn started_file(&self, connection: &mut PgConnection, file_name: &str) -> Result<bool, Error> {
+        let last: Option<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT direction, event, detail FROM public.migration_event_log
+              WHERE migration_id = $1 ORDER BY event_number DESC LIMIT 1",
+        )
+        .bind(self.migration.as_str())
+        .fetch_optional(&mut *connection)
+        .await?;
+        Ok(last.is_some_and(|(direction, event, detail)| {
+            direction == self.direction.as_str()
+                && event == MigrationEvent::FileStarted.as_str()
+                && detail.as_deref() == Some(file_name)
+        }))
     }
 
     fn expect_row(&self, rows_affected: u64, action: &str) -> Result<(), Error> {

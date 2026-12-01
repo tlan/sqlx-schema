@@ -464,12 +464,14 @@ async fn release_cut_verifies_and_moves_development_into_the_release() {
     assert!(cut.contains("0 failed"), "{cut}");
     assert!(
         cut.ends_with(
-            "release R4 cut (on R3) with 0010_add_phone, 0011_phone_index\n\
+            "release R4 cut (on R3) with 0010_add_phone, 0011_phone_index; \
+             expected schema: migrations/rel/R4/schema.json\n\
              rebuild to use it; branch for R4 from this commit\n"
         ),
         "{cut}"
     );
     assert!(commands.copy.release_folder("R4").join("0011_phone_index").is_dir());
+    assert!(commands.copy.release_folder("R4").join("schema.json").is_file());
     assert_eq!(commands.copy.catalog().tree().main_head().as_str(), "R4");
 }
 
@@ -579,4 +581,56 @@ fn release_propose_accept_and_reject_without_a_database() {
     let no_migrations = CommandRun::new(None, &["release", "propose", "--release-name", "X", "--parent", "R3"])
         .failed_with(INVALID_ARGUMENTS);
     assert!(no_migrations.contains("--migrations"), "{no_migrations}");
+}
+
+// ----- schemas -----------------------------------------------------------------
+
+#[tokio::test]
+async fn schema_show_prints_the_database_schema_and_verify_says_what_it_compared() {
+    let database = TestDatabase::create("cli_schema_show").await;
+    run(&database, &["upgrade", "--to", "R3"]);
+    let sql = run(&database, &["schema", "show", "--format", "sql"]);
+    assert!(sql.contains("CREATE TABLE public.person ("), "{sql}");
+    let yaml = run(&database, &["schema", "show", "--format", "yaml"]);
+    assert!(yaml.starts_with("format: 1\n"), "{yaml}");
+
+    let no_file = CommandRun::new(Some(&database), &["schema", "show", "--release", "R3"]).failed_with(COMMAND_FAILED);
+    assert!(no_file.contains("R3 has no expected schema (it was cut before sqlx-schema 0.3)"), "{no_file}");
+    let verify = run(&database, &["schema", "verify"]);
+    assert_eq!(verify, "schema not checked: R3 has no expected schema (it was cut before sqlx-schema 0.3)\n");
+    let before = run(&database, &["upgrade", "--schema-check-before", "warn"]);
+    assert!(
+        before.starts_with("warning: before the upgrade: schema not checked: R3 has no expected schema"),
+        "{before}"
+    );
+}
+
+#[tokio::test]
+async fn generate_asks_about_renames_and_takes_the_answer_as_an_option() {
+    let server = TestServer::start().await;
+    let commands = SquashCommands::new("cli_generate", &server).await;
+    let changed = server.create_database("cli_generate_changed").await;
+    run(&changed, &["upgrade", "--to", "development"]);
+    let mut connection = changed.connect().await;
+    sqlx_schema::sqlx::raw_sql("ALTER TABLE person RENAME COLUMN phone TO mobile")
+        .execute(&mut connection)
+        .await
+        .unwrap();
+    changed.close(connection).await;
+    let url = changed.connect_options().to_url_lossy().to_string();
+
+    // Without a terminal nothing is asked: it refuses and names the options.
+    let unanswered =
+        commands.run_command(&["generate", "--from", &url, "--name", "rename_phone"], true).failed_with(COMMAND_FAILED);
+    assert!(unanswered.contains("column public.person.phone was dropped; was it renamed to mobile"), "{unanswered}");
+    assert!(unanswered.contains("--rename public.person.phone=<new name>"), "{unanswered}");
+    assert!(!commands.copy.development_folder().join("0012_rename_phone").exists());
+
+    let generated = commands
+        .run_command(&["generate", "--from", &url, "--name", "rename_phone", "--rename", "person.phone=mobile"], true)
+        .succeeded();
+    assert!(generated.contains("rename: column public.person.phone -> mobile"), "{generated}");
+    assert!(generated.contains("wrote migrations/dev/0012_rename_phone/up.pre.sql"), "{generated}");
+    let up = fs::read_to_string(commands.copy.development_folder().join("0012_rename_phone/up.pre.sql")).unwrap();
+    assert!(up.ends_with("ALTER TABLE public.person RENAME COLUMN phone TO mobile;\n"), "{up}");
 }

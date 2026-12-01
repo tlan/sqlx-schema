@@ -792,6 +792,11 @@ fn a15_a16_a19_shadowing_search_path_and_table_level_changes() {
         ["up.pre.sql:1: set_config('search_path', ...) changes how names resolve; not analysed"]
     );
     assert!(analyse("SELECT set_config('application_name', 'x', false);").is_complete());
+    // The reset a squash puts between merged files returns to the search
+    // path every file starts with, which is what the analysis assumes.
+    let reset =
+        analyse(&format!("CREATE TABLE a (x int);\n{}\nCREATE TABLE b (x int);", crate::executor::RESET_SESSION));
+    assert!(reset.is_complete(), "{:?}", reasons(&reset));
 
     let row_security = [
         ("m1", "CREATE TABLE t (x int);"),

@@ -79,11 +79,11 @@ async fn migrations_with_code_merge_into_steps_that_resume_after_a_crash() {
          (runs the code of 0004_split_name, 0005_normalize_names)\n\
          kept   0006_document_whitespace: nothing to merge it with"
     );
-    let DraftMigration::Merged { code: Some(code), up_sql, up_post_sql, .. } = &draft.migrations[0] else { panic!() };
+    let DraftMigration::Merged { code: Some(code), up_pre, up_post, .. } = &draft.migrations[0] else { panic!() };
     assert_eq!(code.up, ExecutionMode::Phased { resumable: true, abortable: false });
     assert!(
-        up_sql.contains("-- from 0004_split_name/up.pre.sql")
-            && up_post_sql.contains("0005_normalize_names/up.post.2.sql")
+        up_pre[0].contains("-- from 0004_split_name/up.pre.sql")
+            && up_post.last().is_some_and(|post| post.contains("0005_normalize_names/up.post.2.sql"))
     );
     let generated = fs::read_to_string(proposal.directory().join("code/m0004_squashed/mod.rs")).unwrap();
     assert!(generated.contains("pub mod m0004_split_name;\npub mod m0005_normalize_names;\n"), "{generated}");

@@ -7,6 +7,7 @@
 //!   migrations/
 //!     rel/R1/0001_create_person/up.pre.sql
 //!     rel/R2/0004_split_name/...
+//!     rel/R2/schema.json    R2's expected schema (or schema.yaml), and schema.sql for review
 //!     dev/0010_add_phone/...
 //!     proposals/R4/         squash and release proposals under review
 //! ```
@@ -20,7 +21,7 @@ use std::path::{Component, Path, PathBuf};
 use crate::files::{MigrationDirectory, is_ignored_file_name, scan_migration_directory_at};
 use crate::naming::NamingScheme;
 use crate::problems::Problems;
-use crate::settings::{MIGRATIONS_DIRECTORY, SETTINGS_FILE, Settings};
+use crate::settings::{MIGRATIONS_DIRECTORY, SETTINGS_FILE, SchemaFileFormat, Settings};
 
 /// The table of a crate's `Cargo.toml` that renames the settings file or the
 /// migrations folder.
@@ -54,6 +55,19 @@ pub enum MigrationFolder {
     Development,
 }
 
+/// Name (without extension) of a release's expected schema files in its
+/// folder: `schema.json` or `schema.yaml`, and `schema.sql` for review.
+pub const EXPECTED_SCHEMA_FILE_STEM: &str = "schema";
+
+/// A release's expected schema files, as found in its folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExpectedSchemaFiles {
+    /// `schema.json` or `schema.yaml`, and which.
+    pub schema: (PathBuf, SchemaFileFormat),
+    /// `schema.sql`, if there is one.
+    pub sql: Option<PathBuf>,
+}
+
 /// A release's folder as read from disk.
 #[derive(Debug)]
 pub struct ReleaseFolder {
@@ -61,6 +75,9 @@ pub struct ReleaseFolder {
     pub name: String,
     /// Its migrations, in run order.
     pub migrations: Vec<MigrationDirectory>,
+    /// Its expected schema, written when it was cut (releases cut before
+    /// sqlx-schema 0.3 have none).
+    pub expected_schema: Option<ExpectedSchemaFiles>,
 }
 
 /// Every migration folder of a set, as read from disk.
@@ -174,6 +191,17 @@ impl MigrationsLayout {
     /// The folder of release `name`'s migrations.
     pub fn release_path(&self, name: &str) -> PathBuf {
         self.released_path().join(name)
+    }
+
+    /// A release's expected schema file in `format` (`schema.json`,
+    /// `schema.yaml`).
+    pub fn expected_schema_path(&self, release: &str, format: SchemaFileFormat) -> PathBuf {
+        self.release_path(release).join(format!("{EXPECTED_SCHEMA_FILE_STEM}.{}", format.extension()))
+    }
+
+    /// A release's expected schema rendered as SQL, for review (`schema.sql`).
+    pub fn schema_sql_path(&self, release: &str) -> PathBuf {
+        self.release_path(release).join(format!("{EXPECTED_SCHEMA_FILE_STEM}.sql"))
     }
 
     /// The folder of the development migrations.
@@ -297,19 +325,52 @@ impl TreeScanner<'_> {
         let releases = settings
             .releases
             .iter()
-            .map(|release| ReleaseFolder {
-                name: release.name.clone(),
-                migrations: self.folder(&layout.release_path(&release.name)),
+            .map(|release| {
+                let folder = layout.release_path(&release.name);
+                ReleaseFolder {
+                    name: release.name.clone(),
+                    migrations: self.folder(&folder, true),
+                    expected_schema: self.expected_schema(&folder),
+                }
             })
             .collect();
-        let development = self.folder(&layout.development_path());
+        let development = self.folder(&layout.development_path(), false);
         let tree = MigrationTree { releases, development };
         self.check_unique_ids(&tree);
         tree
     }
 
-    /// The migrations of one folder in run order; a missing folder has none.
-    fn folder(&mut self, folder: &Path) -> Vec<MigrationDirectory> {
+    /// The expected schema files of a release folder.
+    fn expected_schema(&mut self, folder: &Path) -> Option<ExpectedSchemaFiles> {
+        let candidates: Vec<(PathBuf, SchemaFileFormat)> = [SchemaFileFormat::Json, SchemaFileFormat::Yaml]
+            .into_iter()
+            .map(|format| (folder.join(format!("{EXPECTED_SCHEMA_FILE_STEM}.{}", format.extension())), format))
+            .filter(|(path, _)| path.is_file())
+            .collect();
+        let sql = folder.join(format!("{EXPECTED_SCHEMA_FILE_STEM}.sql"));
+        let sql = sql.is_file().then_some(sql);
+        match candidates.as_slice() {
+            [] => {
+                if let Some(sql) = &sql {
+                    self.problems.push(format!(
+                        "{} has no schema.json or schema.yaml beside it; it is only a rendering of one",
+                        self.layout.relative(sql)
+                    ));
+                }
+                None
+            }
+            [schema] => Some(ExpectedSchemaFiles { schema: schema.clone(), sql }),
+            _ => {
+                self.problems
+                    .push(format!("{} has both schema.json and schema.yaml; keep one", self.layout.relative(folder)));
+                None
+            }
+        }
+    }
+
+    /// The migrations of one folder in run order; a missing folder has
+    /// none. A release folder may also hold its expected schema files.
+    fn folder(&mut self, folder: &Path, release: bool) -> Vec<MigrationDirectory> {
         if !folder.exists() {
             return Vec::new();
         }
@@ -317,6 +378,12 @@ impl TreeScanner<'_> {
         for path in self.entries(folder) {
             let id = file_name(&path);
             let relative = self.layout.relative(&path);
+            let schema_file = ["json", "yaml", "sql"]
+                .iter()
+                .any(|extension| id == format!("{EXPECTED_SCHEMA_FILE_STEM}.{extension}"));
+            if release && schema_file && path.is_file() {
+                continue;
+            }
             if !path.is_dir() {
                 self.problems.push(format!("{relative} is not a directory; each migration is a directory"));
                 continue;

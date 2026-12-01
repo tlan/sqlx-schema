@@ -29,7 +29,7 @@ choose. The prefix orders the migrations of a folder.
 
 ```text
 migrations/rel/R2/0004_split_name/
-  up.pre.sql        pre phase (more files: up.pre.2.sql, up.pre.3.sql, ...)
+  up.pre.sql        pre phase (more files: up.pre.2.sql, up.pre.3.sql, ..., each committing on its own)
   up.post.sql       post phase (optional)
   up.abort.sql      undoes up.pre when a half-done migration is aborted (optional)
   down.pre.sql      the same for the down direction (optional)
@@ -45,12 +45,73 @@ Each direction runs in one of two modes:
 
 * `ExecutionMode::SingleTransaction`: pre files, code and post files in one
   transaction. A failure rolls back everything.
-* `ExecutionMode::Phased { resumable, abortable }`: pre files in one
-  transaction, code with its own batch transactions, post files in one
-  transaction. Each phase is recorded in the same transaction as its work, so
-  after a crash or power loss the migration can be **resumed** (the code continues
-  from its checkpoint) or **aborted** (the code's `abort` step and
-  `up.abort.sql` return to the state before the migration).
+* `ExecutionMode::Phased { resumable, abortable }`: pre files, then code with
+  its own batch transactions, then post files. Each part is recorded in the
+  same transaction as its work, so after a crash or power loss the migration
+  can be **resumed** (the code continues from its checkpoint) or **aborted**
+  (the code's `abort` step and `up.abort.sql` return to the state before the
+  migration).
+
+Numbered files of a phase commit one after another, in both modes: what
+`up.pre.sql` commits is there for `up.pre.2.sql`. Use them for what
+PostgreSQL only allows after a commit (a label added to an enum, then used),
+or to keep finished work when a later step fails. In one transaction, the
+pre files before the last and the post files after the first commit on their
+own; the last pre file, the code and the first post file share one
+transaction, so a migration with one file per phase is all or nothing. A run
+stopped between two files is resumed with the next one (`resume`); an
+abortable migration can still be aborted until a post file has committed, so
+its `up.abort.sql` must cope with any number of its pre files committed.
+Each file and the code start with the session's own `search_path` and role:
+a `SET search_path` (or `SET ROLE`) in one file holds for that file only, as
+after a resume, which starts a new session, and the runner records progress
+with its own role, so a file may `SET ROLE` to one without rights on the
+state tables. Use `SET LOCAL` or qualified names to make that explicit. Code
+that saves or loads its own checkpoints (`save_checkpoint`,
+`load_checkpoint`) does so with whatever role it set: it must keep, or
+restore before checkpointing, a role that can read and write the state
+tables (`RESET ROLE` before `save_checkpoint`).
+
+A file holding only a statement PostgreSQL refuses inside a transaction
+runs without one, and the runner records it right after: `CREATE [UNIQUE]
+INDEX CONCURRENTLY <name> ON ...`, `DROP INDEX CONCURRENTLY`, `REINDEX
+{INDEX | TABLE} [CONCURRENTLY]` (a plain one only when alone in its file, as
+PostgreSQL 14+ refuses a transaction for one of a partitioned table; next to
+other statements it runs in their transaction), `ALTER TABLE ... DETACH
+PARTITION ... CONCURRENTLY` and `VACUUM`. So a large table gets its index
+without blocking writes. Such a statement must be alone in its file (the
+catalog refuses it next to others, or in an abort file), and an index built
+concurrently needs a name. If the run stops there (a crash, or the build fails: a unique index
+over duplicate rows), the migration is half-done; `resume` first repairs what
+the interrupted statement left (it drops an invalid index, skips one already
+built, finishes a pending detach, drops the `_ccnew` leftovers of a
+reindex, on partitions and TOAST tables too), then runs it again. It repairs
+only after a run that started the statement: the runner records the start
+when the catalog shows the statement can succeed (the index name is free,
+the index or partition is there), so a statement refused before it changed
+anything (an index name another table already uses, a detach from the wrong
+parent) fails again on resume instead of counting as done. What a repair
+could not tell apart from its own leftovers is refused before the statement
+runs: an invalid index of that name already on the table, invalid
+`_ccnew` indexes of an earlier reindex, `REINDEX ... CONCURRENTLY` by a role
+that does not own the table (PostgreSQL 17+ lets a role with `MAINTAIN`
+reindex, but only the owner can drop what an interruption leaves), and,
+unless the role is a superuser, `REINDEX TABLE CONCURRENTLY` of a table with
+a TOAST table (the index an interruption leaves there is in `pg_toast`,
+which other roles normally cannot drop from; reindex its indexes with
+`REINDEX INDEX CONCURRENTLY` instead). An `abort` first brings an
+interrupted pre file's statement to done or not run (as the repair does, and
+it finishes a drop that left the index invalid, even one already invalid
+before, since done is a state the abort file has to handle anyway), so
+`up.abort.sql` sees no state in between; once a post file's statement has
+started, `abort` is refused like after a committed post file (`status` says
+so), and only `resume` finishes it (not after a `VACUUM` or plain `REINDEX`,
+which change nothing an abort would undo). An invalid index or a pending detach left in a
+database shows in its captured schema (as objects the model cannot hold),
+so `schema verify` and the verifier see them. Statements that
+cannot run in a transaction at all (`REINDEX SCHEMA`, `CREATE DATABASE`,
+`ALTER SYSTEM`, ...) are refused, and so are names a resume could not look
+up (`U&"..."`, three-part names).
 
 **Release**: a parent release plus the migrations it adds (the folder
 `migrations/rel/<release>/`). Release names are free-form (`R2`, `1.4.0`,
@@ -161,6 +222,26 @@ crate = "crates/app-schema"
 crate = "crates/audit-schema"
 ```
 
+## Moving from 0.2
+
+0.3 reads a 0.2 migration set as it is, but runs some migrations
+differently. Review these before upgrading databases with it:
+
+- Numbered files (`up.pre.sql`, `up.pre.2.sql`, ...) now each commit on
+  their own; in 0.2 a phase's files shared one transaction. A migration in
+  one transaction that fails in its second file keeps what the first
+  committed (`resume` continues with the second), and an abortable
+  migration's `up.abort.sql` may run after only some of its pre files
+  committed. Check the migrations with several files and the abortable
+  ones, and run `verify --crash-checks`, which crashes runs after each file.
+- Each file and the code start with the session's own role and
+  `search_path`: a `SET ROLE` or `SET search_path` in one file no longer
+  reaches the next. Repeat it in each file that needs it.
+- A statement PostgreSQL refuses in a transaction (`CREATE INDEX
+  CONCURRENTLY`, `VACUUM`, ...) must be alone in its file, which then runs
+  without a transaction; next to other statements it is refused. Move it
+  into a numbered file of its own.
+
 ## Moving from 0.1
 
 0.2 cannot read a 0.1 migration set: `releases.toml` and freely named
@@ -213,6 +294,7 @@ my-schema/
   migrations/
     rel/R1/0001_create_person/
     rel/R2/0004_split_name/
+    rel/R2/schema.json    R2's expected schema, written when it was cut
     dev/0010_add_phone/   unreleased
   src/lib.rs
 ```
@@ -223,6 +305,11 @@ naming = "sequence"       # or "timestamp"
 migrations_binary = "migrations"  # the binary the `sqlx-schema` command runs
 # released_folder = "rel" # the folder names, if you want others
 # development_folder = "dev"
+
+# [schema]                # each release's expected schema, written by `release cut`
+# format = "yaml"         # default "json"
+# sql = true              # also write schema.sql (the same schema as SQL), for review
+# schemas = ["app"]       # compare only these schemas (default: every user schema)
 
 # Releases in the order they were released, each with the checksum of every
 # migration it added, recorded when it was cut.
@@ -336,6 +423,12 @@ async fn main() -> ExitCode {
 Call `catalog()` in a unit test too, so an invalid catalog fails the tests
 before anything ships.
 
+Migration code is for data: conversion, cleanup and moving data between the
+schema the pre files leave and the one the post files expect. Change the
+schema itself (tables, columns, types, enum labels) in the SQL files, where
+`verify`, the dependency analysis and squash can see it; schema changes made
+from code work, but those tools cannot see them.
+
 Migration code implements `MigrationCode` (`up`, `down`, `abort`). In phased mode it
 commits in batches, saves a checkpoint in each batch's transaction
 (`context.save_checkpoint`) and reports each commit with
@@ -362,7 +455,8 @@ let plan = runner.plan().await?;                     // what upgrade() would run
 let outcome = runner.upgrade().await?;               // or upgrade_to("R3"); also revert(n), resume(), abort()
 let down = runner.plan_downgrade_to("R2").await?;    // what downgrade_to("R2") would revert
 let outcome = runner.downgrade_to("R2").await?;
-println!("{status}\n{plan}\n{down}\n{outcome}");
+let schema = runner.verify_schema().await?;          // the schema against its release's expected schema
+println!("{status}\n{plan}\n{down}\n{outcome}\n{schema}");
 ```
 
 The results print themselves (`Display`; a `RunOutcome` says what it did,
@@ -381,7 +475,9 @@ Other setters: `target_release` (the release this build expects when a command
 names none; by default everything the build contains: its development
 migrations when it has any, otherwise its newest release, so main and lab
 builds run development and a release branch, whose `dev/` is empty, runs its
-release; set it only to build an older release on purpose), and `options` to pass a whole `RunnerOptions` (it replaces
+release; set it only to build an older release on purpose), `schema_check_before_upgrade` and
+`schema_check_after_upgrade` (see "Schemas" below; default `SchemaCheck::NotChecked`),
+and `options` to pass a whole `RunnerOptions` (it replaces
 every option, so call it before the other setters). A `Runner`'s `Debug`
 output never shows the password.
 
@@ -413,8 +509,10 @@ Errors say what to do, and applications can match on them:
   the migrations, including released migrations that no longer match their
   recorded checksum.
 - `Error::ChangedReleasedMigrations` (the database ran another version of a
-  released migration), `UntrustedStateTables`, and for stamp
-  `SchemaDiffers` (with the `SchemaComparison`).
+  released migration), `UntrustedStateTables`, for stamp `SchemaDiffers`
+  (with the `SchemaComparison`), and `SchemaDrift` when a schema check set
+  to `SchemaCheck::Refuse` finds differences (with the `SchemaVerification`;
+  after an upgrade it names the migrations that ran).
 - `Error::File` names the file of an I/O error; `SourceDiffers` and
   `ChangesFailed` come from the commands that edit the migrations directory.
 
@@ -534,11 +632,14 @@ status                        current release (with advice on unknown migrations
 check   [--to RELEASE]        is the database at the release? exit 0 yes, 3 migrations pending, 4 a run in progress, 1 unusable
 plan    [--to RELEASE]        migrations an upgrade (or a downgrade, to an earlier release) would run
 upgrade [--to RELEASE]        apply them (default: everything this build has, development migrations included)
+        [--schema-check-before off|warn|refuse] [--schema-check-after off|warn|refuse]
 downgrade --to RELEASE        revert, newest first, everything not part of an earlier release
 revert  --migrations N        revert the newest N migrations
 resume                        finish a half-done migration from where it stopped
 abort                         undo a half-done migration
 stamp   --as RELEASE  --scratch-server URL
+schema show [--release R | --file F] [--format json|yaml|sql] [--output F]   a schema (default: the database's)
+schema verify                 the schema against its release's expected schema; exit 1 when they differ
 
 development (.development_commands(hooks))
 verify  --scratch-server URL  [--crash-checks] [--skip-reversibility-checks]
@@ -551,13 +652,15 @@ release retire --into R2 [--retire R1p3] [--record hash|hash+ids]  --scratch-ser
 release propose --release-name R3p1 --parent R3 --migrations a,b  [--scratch-server URL]
 release accept R3p1  [--scratch-server URL]
 release reject R3p1
+adopt --from URL [--name baseline]  --scratch-server URL       a database without migrations becomes the first migration
+generate --from URL --name DESCRIPTION [--rename t.old=new] [--no-renames]  --scratch-server URL
 
 common options
   DATABASE_URL / SQLX_SCHEMA_SCRATCH_SERVER_URL   environment alternatives to --database-url / --scratch-server;
                                 prefer them (or PGPASSWORD, .pgpass) for passwords: arguments show in process listings
   --lock-timeout SECONDS        commands that change the database (default 60; 0 waits indefinitely)
   --disconnect-other-sessions   terminate other client sessions instead of refusing
-  --source-directory DIR        squash and release: the crate holding the migration set (default: where the binary was built)
+  --source-directory DIR        squash, release, adopt, generate: the crate holding the migration set (default: where the binary was built)
   --scratch-setup FILE          SQL run once in the base of all scratch databases (e.g. CREATE EXTENSION)
 ```
 
@@ -604,7 +707,7 @@ case $? in
 esac
 ```
 
-Commands that edit the migration set (`squash`, `release`) default to the
+Commands that edit the migration set (`squash`, `release`, `adopt`, `generate`) default to the
 crate the binary was built from; on another machine pass
 `--source-directory`. They refuse when the files there differ from what the
 binary embeds (rebuild first), and print the directory they change.
@@ -641,18 +744,144 @@ Checks:
 5. every upgrade along a line gives the target's schema; every upgrade across
    lines runs both orders from the common ancestor with the same data and
    must give the same schema and data (this catches non-commuting backports);
-6. with `--crash-checks`, every phased migration is crashed after its pre phase,
-   after its first batch and after its code, then resumed and aborted, and
-   compared with an uninterrupted run or the state before the migration;
+6. with `--crash-checks`, every migration that can stop half-done is crashed
+   after each numbered file, after its pre phase, after its first batch and
+   after its code, and around a statement that runs outside a transaction:
+   right after the run recorded its start, partway through (a second
+   session holds a lock the statement waits for after its first commit, and
+   the statement is cancelled while it waits) and before it is recorded;
+   then resumed and aborted (as far as each is possible), and compared with
+   an uninterrupted run or the state before the migration. The revert of
+   every reversible migration is crashed the same way;
 7. no migration file controls transactions (`BEGIN`, `COMMIT`, `ROLLBACK`,
    `SAVEPOINT`): a `COMMIT` inside a file would commit the runner's
-   transaction halfway and break the crash guarantees.
+   transaction halfway and break the crash guarantees;
+8. each release's expected schema file (see "Schemas") describes what the
+   release builds, and its `schema.sql` renders that file.
 
-Schema comparison covers schemas, tables, columns, constraints (also of
-domains), indexes, views, sequences, types, domains, functions, triggers,
-extensions, row security and policies; the module documentation of
-`sqlx_schema::verify::schema` lists what is not compared (privileges,
-comments, partition bounds, ...).
+Schemas are compared with the schema model (`sqlx_schema::schema`): schemas,
+extensions, enums, domains and their constraints, composite types,
+sequences, functions and procedures, tables (columns, constraints, indexes,
+triggers, replica identity, row security, policies, partitioning, storage
+options) and views.
+Its module documentation lists what is not compared (privileges, ownership,
+comments, ...) and what it only compares by name (rules, statistics objects,
+aggregates, operators, ...).
+
+## Schemas
+
+`sqlx_schema::schema::DatabaseSchema` describes a database's schema, read
+from the system catalog (no `pg_dump`). It compares two schemas, renders one
+as SQL in dependency order, and is written as JSON or YAML with a stable
+order, so a diff of the file is reviewable. Objects that belong to an
+extension are left to the extension; objects the model cannot describe are
+listed and never rendered. `schema show` prints a database's schema (or a
+release's expected schema, or a file) as JSON, YAML or SQL.
+
+**Expected schemas.** `release cut` writes the schema its verification built
+to the release's folder (`rel/R4/schema.json`, or `schema.yaml`; with
+`[schema] sql = true` also `schema.sql`, the same schema as SQL, for review),
+and `catalog!()` embeds it. `[schema] schemas` limits it to some schemas. A
+verified `release accept` writes one too, and `release retire` writes one
+for a `--into` release cut before sqlx-schema 0.3. Releases cut before 0.3
+have none. `verify` fails when a file no longer describes what its release
+builds.
+
+**Checking a database.** `schema verify` (`Runner::verify_schema`) compares
+the database's schema with the expected schema of the release it is at,
+without a scratch server: it shows changes made outside the migrations. It
+says why it compared nothing when the database is not exactly at a release,
+or the release has no expected schema. `RunnerOptions` (or
+`upgrade --schema-check-before/--schema-check-after`) choose what a
+difference does before an upgrade (and at `ensure_ready(Require)`) and after
+it: `NotChecked` (the default), `Warn`, or `Refuse` (`Error::SchemaDrift`;
+before an upgrade nothing runs). Definitions are PostgreSQL's own text,
+which can differ between major versions: cut releases with a scratch server
+of production's version (a note says when the versions differ).
+
+**Adopting a database without migrations.** In a new migration set
+(`sqlx-schema init`):
+
+```sh
+sqlx-schema adopt --from postgres://user@host/app --scratch-server postgres://user@host/postgres
+sqlx-schema release cut R1 --scratch-server ...
+sqlx-schema stamp --as R1 --scratch-server ...      # on each existing database
+```
+
+`adopt` reads the database's schema (it changes nothing there), renders it
+without what an empty scratch database already has (`--scratch-setup`, the
+server's template), builds the SQL on a scratch database and compares the
+result with the source, and only then writes it as `dev/0001_baseline/up.pre.sql`.
+Reference data is not part of a schema: add it to the file. What the model
+cannot describe is listed in the file and the report, to add by hand;
+`stamp` compares the schemas, so it refuses until the baseline creates them.
+
+**Generating a migration.** Change a development database by hand (or with
+another tool), then:
+
+```sh
+sqlx-schema generate --from postgres://user@host/dev_db --name add_notes --scratch-server ...
+```
+
+It builds the development migrations on a scratch database, compares their
+schema with the changed database, and writes the difference as a new
+development migration (`up.pre.sql` and `down.pre.sql`), after running both
+on a fresh build. What is generated: new objects and columns, changed
+defaults and nullability, widened `varchar`/`numeric` types, enum labels
+added, removed or reordered, attributes added to composite types, identity
+and sequence options, and dropping and recreating views, functions,
+constraints, indexes, triggers and policies. What is left to you (listed in
+the report and at the end of the last up file): dropping tables, columns,
+sequences, types, schemas and extensions; type changes that rewrite the
+table or can lose data (and the views using such a column); collation,
+generated-expression and partitioning changes; a column becoming or ceasing
+to be an identity; data changes; objects the model cannot describe; and
+a dropped function that something left to you (a table dropped by hand,
+say) still uses.
+
+The migration is numbered files that commit one after another, so it
+avoids long locks and what PostgreSQL only allows after a commit:
+
+* `up.pre.sql`: labels added to enums (PostgreSQL cannot use a label in
+  the transaction that adds it);
+* then the main changes;
+* each new index on an existing table, built with `CREATE INDEX
+  CONCURRENTLY` in a file of its own (writes go on while it builds; a
+  string with a backslash is written as `E'...'`, as such a file needs);
+* checks and foreign keys added to existing tables `NOT VALID` (a brief
+  lock, no scan), foreign keys that need one of those new unique indexes,
+  foreign keys that used a primary key, unique constraint or unique index
+  the main changes drop (dropped there first, as it needs them), and a
+  `CHECK (column IS NOT NULL) NOT VALID` for each column becoming
+  `NOT NULL` (named `<table>_<column>_not_null_check`);
+* their `VALIDATE CONSTRAINT` (a scan that does not block writes), then
+  `SET NOT NULL`, which the validated check spares its scan.
+
+Partitioned tables and partitions keep the plain statements, where
+PostgreSQL does not allow these. Removing or reordering enum labels rebuilds
+the type at the end of the main changes: what uses it in a way that blocks
+a column's type change (on the tables with a column of the type: their
+views, policies, triggers, checks, exclusion constraints and indexes; on
+any table: what names the type, column defaults and policies reading those
+tables; and foreign keys between its columns) is dropped, the columns move to the new type through text
+(also those of tables and columns you drop by hand, which are still there), and
+what was dropped is created again; what the later files add comes after the
+rebuild and needs none of this. Rows holding a removed label make it fail. The down SQL does the reverse, so labels a migration adds are removed
+by its down SQL the same way, and labels it removes are added back first.
+Domains, composite types and partitioned tables using the enum, functions
+using it or depending on its tables, and generated columns on those tables
+leave that to you. Materialized views the rebuild drops are created again
+with their data right away, in creation order, not in the refresh order of
+the end of a migration: one that reads another through a function may fail
+there, and stays filled even when it was created `WITH NO DATA`. The check
+of the generated migration shows it; edit the order by hand. `adopt` and `generate`
+keep to the schemas `[schema] schemas` names. A dropped column and an added one of the same type in
+the same table may be a rename (a rename keeps the data; drop and add lose
+it), so `generate` asks; for scripts, `--rename person.full_name=display_name`
+answers (`--rename person.full_name=` means "not renamed"), and
+`--no-renames` answers every question with "not renamed". A table dropped and
+one with the same columns added is asked about the same way. Review the
+migration before you commit it, as you would one written by hand.
 
 The application provides `VerificationHooks`: `seed`, `check_invariants`,
 `verify_seals`, `sealed_tables` and `columns_excluded_from_data_comparison`
@@ -665,9 +894,10 @@ it:
 
 1. `release cut R4 --scratch-server URL` verifies the build
    (every release, every upgrade), then moves every migration of `dev/` into
-   `rel/R4/` under the same id, records R4 in the settings file with the
-   checksum of each migration, and moves development onto R4. A failure
-   halfway undoes everything.
+   `rel/R4/` under the same id, writes R4's expected schema there (see
+   "Schemas"), records R4 in the settings file with the checksum of each
+   migration, and moves development onto R4. A failure halfway undoes
+   everything.
 2. Commit, rebuild, and branch for R4 from that commit. Main goes on with new
    migrations in `dev/`, on top of R4.
 
@@ -727,7 +957,11 @@ sqlx-schema release retire --into R2 --retire R1p3 --scratch-server URL   # [--r
 
 The migrations of R2's whole lineage become one SQL baseline
 (`0001_baseline`: their SQL in order, without their Rust code, which on a
-fresh, empty database has no data to convert). Verification compares it with
+fresh, empty database has no data to convert, in numbered files that commit
+where the originals do, as a squash makes them, so a `CREATE INDEX
+CONCURRENTLY` stays alone in its file). The SQL a squash put between code
+steps, which only the merged code file holds, is in it too, in the code's
+place. Verification compares it with
 the full history from an empty database, schema and data, and refuses a
 difference, such as reference data a migration's code writes (put that in
 the baseline as SQL). Then R2 becomes the root, the releases before it go,
@@ -767,6 +1001,21 @@ before it changes anything:
    file's `[squashed]` what each merged migration replaced. Or `squash
    reject` deletes the proposal.
 
+Merging keeps the commits that matter: where an original commits between
+numbered files (or between the pre and post files of a phased migration
+without code), around a statement that runs outside a transaction, and after
+a file that adds an enum label (the SQL after it may use the label), the
+merged SQL starts a new numbered file; a merge that would put an added label
+(by SQL, or by code whose file mentions the words ADD and VALUE) inside a
+transaction of code running in one transaction, before more of it, is not made. Only the code file's
+own text is read: a label added through a helper in another module or SQL from
+`include_str!` is not seen (add labels in SQL files; code is for data). Such a merge is still caught before it is used,
+because verifying the proposal runs it on an empty database, where using the
+label in the transaction that added it fails. Other originals that followed one
+another share a file, and so a transaction, with `RESET SESSION
+AUTHORIZATION; RESET ROLE; RESET search_path;` between them, as the runner
+runs before each file: a `SET ROLE` in one still holds for it only.
+
 Migrations with code merge too. The merged migration's SQL before the first
 code is its `up.pre.sql` and after the last its `up.post.sql`; between them
 its code runs the originals' code and the SQL between it as steps
@@ -779,7 +1028,8 @@ step's own checkpoint, so a resume continues inside the step where it
 stopped. It is not abortable. Kept apart: migrations with abort files,
 phased ones that cannot resume, code not in a code file, a direction whose
 code runs in one transaction next to a migration phased in that direction
-(that code must keep running inside one transaction), migrations linked by
+(that code must keep running inside one transaction) or next to a commit
+between two code steps, migrations linked by
 `[satisfies]` (another release line names them), and ones declaring
 `tables_receiving_new_xmin` (an `Execution` field) without code. The generated code is verified as
 generated: edit it after accepting, then verify again.

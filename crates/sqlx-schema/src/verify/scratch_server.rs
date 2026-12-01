@@ -239,6 +239,12 @@ impl ScratchServer {
         Ok(database)
     }
 
+    /// What the names of the databases this server creates start with
+    /// (`migration_verify_<UUIDv7>`), to find them on a shared server.
+    pub fn name_prefix(&self) -> &str {
+        &self.name_prefix
+    }
+
     /// Drop `database`, terminating sessions still connected to it.
     pub async fn drop_database(&self, database: &ScratchDatabase) -> Result<(), Error> {
         self.drop_database_named(&database.name).await?;

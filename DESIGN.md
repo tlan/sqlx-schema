@@ -21,12 +21,81 @@ branches and squashes; and the tool verifies every upgrade path itself.
    (no Rust code between phases) and its `Migrator` fields are semver-exempt.
 2. **Migration execution modes** (per direction):
    - `SingleTransaction`: pre + code + post in one top-level transaction.
-   - `Phased { resumable, abortable }`: pre in one tx, code with its own
-     transactions (batches + checkpoints), post in one tx. Each phase is
+   - `Phased { resumable, abortable }`: pre, then code with its own
+     transactions (batches + checkpoints), then post. Each part is
      recorded in the state table *in the same transaction as its work*.
-   Phases: `pre_done`, `code_done`, `post_done`, `aborting`. Once abort has
+   Numbered files of a phase (`up.pre.sql`, `up.pre.2.sql`, ...) exist to
+   commit one after another, in both modes: what a file commits is there
+   for the next (an enum label added and then used, which PostgreSQL
+   refuses in one transaction; work split so a crash keeps what finished).
+   In one transaction, the pre files before the last and the post files
+   after the first commit on their own, and the last pre file, the code and
+   the first post file share a transaction, so one file per phase is still
+   all or nothing. Phases: `pre_file_<n>` (the first n pre files
+   committed), `pre_done`, `code_done`, `post_file_<n>`, `post_done`,
+   `aborting`. A stop between files always resumes with the next file
+   (nothing is half-done); a stop while code may be half-done resumes only
+   when resumable. Abort undoes the pre phase and the code, so it is
+   refused once a post file committed, and `abort.sql` must cope with any
+   number of pre files committed. Once abort has
    started, only abort may continue (resume is refused), because the abort
-   code may have undone part of the work.
+   code may have undone part of the work. (Until 0.3 every phase's files
+   shared one transaction, which made several files no more than one.)
+   A file holding only a statement PostgreSQL refuses in a transaction
+   (`CREATE`/`DROP INDEX CONCURRENTLY`, `REINDEX {INDEX|TABLE}
+   [CONCURRENTLY]` (plain only alone in its file: on 14+ PostgreSQL refuses
+   a transaction for a partitioned relation, which the text does not show,
+   and a plain one of anything else runs the same without one), `DETACH
+   PARTITION ... CONCURRENTLY`, `VACUUM`; recognised by a small tokenizer, `sql_text.rs`, since `pg_query` is optional) runs
+   without one and is recorded in the next transaction. The gap between
+   cannot be closed, so a resume repairs instead: what each statement leaves
+   when interrupted is known (an invalid index, a `_ccnew` index, a pending
+   detach) and is checked first, by name; hence an unnamed concurrent index
+   is refused. The repair runs only when the run logged `file_started` for
+   that file, which it does only when the catalog shows the statement can
+   succeed (the index name free, the partition attached): otherwise a
+   statement that failed before changing anything ("already exists", the
+   wrong parent) would look like an interrupted one and be recorded as done.
+   What the repair could not tell apart from its own leftovers (an invalid
+   index of that name on the table, `_ccnew` leftovers of an earlier
+   reindex), or could not drop (any leftover of a reindex by a role that
+   does not own the table, which PostgreSQL 17+ allows with `MAINTAIN`; a
+   TOAST table's leftover of `REINDEX TABLE CONCURRENTLY`, in `pg_toast`,
+   for a role that is not a superuser: stricter than needed for one granted
+   USAGE there, but never stuck) is refused before the statement runs. Abort first brings an
+   interrupted pre file's statement to done or not run (the repair, plus
+   finishing a drop that left the index invalid; an index already invalid
+   before the run cannot be told apart, and is dropped as the statement
+   would, which is right either way: the drop may have finished before the
+   crash, so the abort file handles done), as the abort file cannot know
+   the states between; after a post file's statement started, abort
+   is refused (it never undoes post files; a `VACUUM` or plain `REINDEX`
+   aside) and `status` reports it, as the
+   phase alone does not show it. The schema model lists invalid indexes and
+   pending detaches as unsupported objects, since an invalid index's
+   definition is that of a built one. Every file and the code
+   start with `RESET SESSION AUTHORIZATION; RESET ROLE; RESET search_path`
+   (the runner's own `lock_timeout` and keepalives stay): a session `SET`
+   in an earlier file would reach the next only on a first run, never after
+   a resume, and would leak into the migrations after it. The same reset
+   runs, in the same transaction, before every state write that follows a
+   file or code (and an abort's, and a merged migration's step record), and
+   before each original's code among a merged migration's steps, so the
+   state tables the runner writes are written by the session's own role,
+   never by one a file switched to (`SET ROLE app_owner` for its objects'
+   owner), which may have no rights on them. The checkpoints code saves and
+   loads itself (`MigrationContext::save_checkpoint`/`load_checkpoint`) are
+   the exception: they run in the code's transaction, with whatever role the
+   code set, and resetting there would undo that role in the middle of
+   its batch. Code that switches role and checkpoints must keep a role that
+   can read and write the state tables, or restore one (`RESET ROLE`) before
+   it checkpoints.
+   The tokenizer follows PostgreSQL's lexer where it matters for this (line
+   comments end at `\r` too, non-ASCII identifier and dollar-tag
+   characters, ASCII-only case folding, 63-byte truncation) and refuses what
+   it cannot read for sure (`U&"..."` names, a `'...'` string with a
+   backslash, whose meaning depends on `standard_conforming_strings`). A first pre file of that kind writes `pre_file_0` before it
+   runs, so even a failure there leaves a half-done direction to resume.
 3. **Abort** = `MigrationCode::abort()` (batched, idempotent undo, e.g. from an undo
    table) followed by `<direction>.abort.sql`, then state flips to the
    opposite direction `post_done`. Validation: phased needs resumable or
@@ -174,8 +243,16 @@ branches and squashes; and the tool verifies every upgrade path itself.
       the target template; cross-line upgrades run both orders from the
       lowest common ancestor with the same seed data and compare schema AND
       data (catches non-commuting backports);
-    - optional crash checks: inject failures (after pre, after batch 1,
-      after code) in every phased migration, resume / abort, compare;
+    - optional crash checks: inject failures (after each numbered file,
+      after pre, after batch 1, after code; around a statement outside a
+      transaction: after its `file_started`, partway, before it is
+      recorded) in every migration that can stop half-done, both
+      directions, resume / abort, compare. "Partway" holds a `ROW
+      EXCLUSIVE` lock on the statement's table from a second session,
+      which every concurrent statement waits for after its first commit,
+      and cancels the statement once `pg_blocking_pids` shows it waiting;
+      `DETACH ... CONCURRENTLY` also adds the partition constraint as a
+      `CHECK`, which an abort or a re-attach must drop;
     - squash equivalence; `stamp --as RELEASE` after schema comparison;
     - no migration file controls transactions (an embedded `COMMIT` would
       split a phase's work from its state record).
@@ -325,7 +402,27 @@ branches and squashes; and the tool verifies every upgrade path itself.
     code steps batch as before, and the checkpoint is `{"step": n,
     "checkpoint": ...}` per level (`MigrationContext::for_step`, nested for a
     merged migration merged again), so a resume continues inside the step.
-    Merged code is resumable, not abortable; abort files, non-resumable
+    Merging keeps the commits that matter: between numbered files, between
+    a phased migration's pre and post files without code, around a
+    statement that runs outside a transaction and after a file adding an
+    enum label (the only cross-migration commit PostgreSQL requires: a
+    label cannot be used in the transaction that added it; detected by the
+    words ADD and VALUE anywhere in the file, even apart, so comments
+    between them, DO blocks and concatenated EXECUTE strings count), merged SQL starts a new
+    numbered file (or, between code steps, a new step); other consecutive
+    originals share a transaction (the user's choice: only the commits
+    PostgreSQL requires), separated by the runner's session reset (one
+    constant, `executor::RESET_SESSION`), so a `SET ROLE` reaches no other
+    original's SQL; the dependency analysis takes `RESET search_path` for
+    the search path a file starts with; a merge whose code runs in one transaction is not
+    made where an added label would sit in that transaction before more of
+    it (code counts as adding one when its code file's text has both words,
+    or when that text is not known; a helper module or `include_str!` SQL
+    is not seen, a documented limit: the proposal's verification on an empty
+    database fails on such a label used too early, so it is refused, never
+    run on a real database); a
+    merge whose code runs in one transaction is not made where a commit
+    would fall between its code steps. Merged code is resumable, not abortable; abort files, non-resumable
     phases, code outside a code file, a direction whose code runs in one
     transaction next to one phased in that direction, `satisfies` links and
     `tables_receiving_new_xmin` without code keep a migration out. A
@@ -334,7 +431,12 @@ branches and squashes; and the tool verifies every upgrade path itself.
 21. **Retiring end-of-life releases** is the only squash of released history:
     `release retire --into R2` folds R2's lineage into one SQL baseline
     (`<first prefix>_baseline`; a fresh database is empty, so
-    data-converting code has nothing to do), verified against the full
+    data-converting code has nothing to do; the SQL between the steps of a
+    squash's merged code, which only its code file holds, is read from the
+    built `Steps` through `MigrationCode::merged_steps` and comes in the
+    code's place, nested merges included), its SQL split into numbered
+    files where the originals commit, as a squash splits it (a statement
+    outside a transaction alone, a commit after an added enum label), verified against the full
     history from an empty database (schema and data; reference data written
     by code shows as a difference). R2 becomes the root; the releases before
     it go, and side lines that do not lead to R2 must be named (`--retire`).
@@ -357,6 +459,258 @@ branches and squashes; and the tool verifies every upgrade path itself.
     directories or writable by everyone are refused, so a planted file
     cannot make the command run another user's code. Production keeps using
     the controller binary, which embeds everything.
+
+### Reading, verifying and generating schemas
+
+Built in 0.3. One building block (23) serves three uses: verifying a
+database's schema (24, 25), adopting a database that has no migrations (26)
+and generating migrations (27).
+
+23. **A schema model** (`sqlx_schema::schema::DatabaseSchema`, replacing
+    `SchemaSnapshot`'s definition strings). It is read from the system
+    catalog, in one transaction with `search_path` set to `pg_catalog`, so
+    every definition PostgreSQL prints names user objects with their schema
+    and rendered SQL means the same whatever path it runs with. No
+    `pg_dump`: it needs a binary matching the server, and its output has
+    `SET`s, ownership and psql commands that migration files must not
+    contain. PostgreSQL 13+. Objects that belong to an extension are left
+    to it, and the state tables are never part of it. Each type, sequence,
+    function, table and view keeps its dependencies (`pg_depend`'s normal
+    ones, with rewrite rules, column defaults, row types and array types
+    mapped to the object they belong to, and a table's constraints named
+    `constraint schema.table.name`: what a view grouping by a primary key
+    or an `ON CONFLICT` in a `BEGIN ATOMIC` body needs), so SQL is rendered in dependency
+    order: extensions after those they require; types, sequences,
+    functions, tables (with their constraints other than foreign keys,
+    which a view grouping by a primary key or a `BEGIN ATOMIC` body using
+    `ON CONFLICT` needs) and views by their dependencies; then sequence
+    owners, indexes, replica identities (of tables and materialized
+    views), foreign keys, triggers (and how
+    they fire), row security and policies,
+    which only need what comes before. A function whose `BEGIN ATOMIC`
+    body reads a table, called by that table's column default or check (or
+    by the default or a check of a domain the table uses), makes a cycle:
+    as `pg_dump` does, the table or domain is created without the defaults
+    and constraints closing it (their needs are kept apart for this; a
+    domain default's are recorded as the domain's own, and are those other
+    than its base type and collation), which are added once the function
+    exists. Only when the table or domain then needs nothing still missing
+    (its own needs, from column types and a partition key, are kept apart
+    too): a partition key or generated column calling the function cannot
+    be added later (a column added later would change the column order),
+    so such a cycle is refused (`DependencyCycle`, naming its objects) by
+    rendering, `adopt` and `generate` (when all its objects are new)
+    instead of producing SQL that fails. Materialized views are created
+    `WITH NO DATA` and refreshed at the end, as `pg_dump` does (a function
+    their query calls may read a view created later, and a function body
+    leaves no dependency), each after the materialized views it may read:
+    those it reaches through the views and functions it depends on and,
+    as a function body leaves no dependency, any view, materialized view
+    or function whose name a function it reaches mentions as a word (a
+    false need only reorders; a cycle keeps creation order). One that is
+    not populated stays so: when a populated one reads it, it is filled
+    before that one and emptied again (`WITH NO DATA`) at the end. Whether a
+    materialized view holds rows is data, not schema (an application
+    refreshes it): it is captured and rendering reproduces it, but it is
+    not compared, so a refreshed database shows no drift and `generate`
+    writes no `REFRESH` for it. Domain constraints that are
+    `NOT VALID` are added after `CREATE DOMAIN`. Function bodies are not checked while the SQL runs
+    (`check_function_bodies`), as `pg_dump` does. The model is compared
+    through keys and definitions (`objects()`), written to and read from
+    JSON and YAML (`serde_norway`, the maintained fork of `serde_yaml`) with
+    a stable order, and diffed (27). An object it sees but cannot describe
+    (rules, statistics, aggregates and window functions, operators,
+    operator classes and families, collations, conversions, range and base
+    types, text search objects, casts, foreign data wrappers, foreign tables
+    and servers, publications, event triggers, table inheritance, typed
+    tables, other table access methods, unlogged sequences of their own, a
+    partition's own column settings and trigger firing, NOT NULL constraints that are NOT
+    VALID or NO INHERIT, invalid indexes and pending partition detaches) is
+    listed in
+    `unsupported` with its schema (none for database-wide objects), compared
+    by name and never rendered; commands that would render it list it as work
+    left to a person. `without(base)` leaves out what an empty database
+    already has (a scratch setup, the server's template), which SQL must not
+    create again. Keys quote names where SQL needs it (`public."a.b"`), so
+    two objects never share one. The capture reads one snapshot
+    (`REPEATABLE READ`) unless the caller's transaction already decides.
+    SQL the model writes is never trusted unchecked: it is built on a
+    scratch database and compared with its source.
+24. **Every release's expected schema.** `release cut` writes the schema its
+    verification built (`VerificationReport::built_schema`) to the release's
+    folder, a verified `release accept` likewise, and `release retire` for
+    an `--into` release that has none. The settings file's `[schema]`
+    chooses JSON (default) or YAML, `sql = true` adds `schema.sql` (the same
+    schema rendered, for review), and `schemas = [...]` limits it; the
+    limit is recorded in the file (`scope`), so whoever compares with it
+    limits the database the same way. The file the runtime reads is JSON or
+    YAML: reading SQL back needs a database, and interpreting DDL without
+    PostgreSQL would be guessing. `catalog!()` embeds the files
+    (`ReleaseDefinition::with_expected_schema`), so a production check needs
+    no scratch server. `verify` fails when a file does not describe what
+    its release builds, or `schema.sql` does not render it; a file written
+    on another PostgreSQL major version only warns, since definitions can
+    print differently. Development has none; releases cut before 0.3 have
+    none, and checks say so instead of failing.
+25. **Verifying a database's schema** against its release's expected
+    schema: `Runner::verify_schema` and the `schema verify` command (exit 1
+    on a difference). `RunnerOptions::schema_check_before_upgrade` (also
+    applied by `ensure_ready(Require)` when the database is ready) and
+    `schema_check_after_upgrade` choose what a difference does:
+    `SchemaCheck::NotChecked` (the default, so existing applications behave
+    as before), `Warn` (a `Warning::Schema`), or `Refuse`
+    (`Error::SchemaDrift`; before an upgrade nothing runs, after one the
+    error names what ran). A check that cannot run (the database is between
+    releases, the release has no expected schema) is a warning when a
+    check was asked for. The state tables are never compared; column order
+    stays a warning.
+26. **Adopting a database without migrations** (`adoption::SchemaAdoption`,
+    the `adopt` command). Only into a migration set without migrations. It
+    reads the database the user names (changing nothing), limited to the
+    `[schema] schemas` the set manages, renders it without what an empty
+    scratch database has, builds the SQL on a
+    scratch database and compares the result with the source, and only
+    then writes `dev/<id>_baseline/up.pre.sql` (no down file, as for a
+    retired baseline). Unsupported objects are listed at the top of the
+    file and in the report. Reference data is not included. `release cut`
+    then builds it from scratch and records it with its expected schema,
+    and `stamp` records each existing database onto it after comparing
+    schemas, so a rendering mistake or a missing object is caught before
+    anything is recorded.
+27. **Generating migrations** (`schema::SchemaDiff`,
+    `generation::MigrationGeneration`, the `generate` command). The desired
+    schema comes from a database the user names. It is diffed with what
+    the development migrations build on a scratch server (both limited to
+    `[schema] schemas`, without what an empty scratch database has), and
+    the result is written as a new development migration (up and down). Each change is a
+    step with its up SQL and the down SQL undoing it, in phases (renames;
+    drops of policies, triggers, views (with functions reading them),
+    foreign keys, constraints, indexes; new schemas and extensions; types, sequences, functions
+    and tables in dependency order; column changes; constraints; views (a
+    view grouping by a primary key needs it) together with what names a
+    column or attribute added to an existing table or composite type it
+    depends on (a `BEGIN ATOMIC` body reading a new column, created or
+    replaced) and what needs one of them (a `BEGIN ATOMIC` body reading a
+    view, a table whose default calls such a function), with the changes
+    of existing tables, domains and composite types that name one of
+    those (a default, check or column calling such a function, a column
+    of such a domain) or a column such a change adds, in dependency
+    order (so the down SQL undoes each before what it needs), the down SQL
+    dropping a function replaced there before what the replacement needs
+    is dropped (it is recreated as it was once the renames are undone)
+    or, when something uses it, restoring it with the renames applied,
+    column renames included (left to a person when a parameter or another
+    relation it reads may have a column of the old name); sequence owners; indexes,
+    foreign keys, triggers, row security, policies; materialized views
+    created or recreated here, created `WITH NO DATA` and filled in the
+    order rendering uses (23; one reading a materialized view that holds
+    no rows in the database and is not created here is left empty, with a
+    note, as filling it would fail);
+    dropped functions last, once no default or domain uses them; one that
+    something left to a person still uses, such as a table, column or
+    domain dropped by hand, is left too, as dropping that object's trigger,
+    default, check, index or policy would change it until it goes). The down
+    SQL undoes the new state backwards, then the renames, then recreates
+    what was dropped and the functions it replaced as they were before the
+    renames (from the original schema, not the renamed model: a `BEGIN
+    ATOMIC` body PostgreSQL kept in step with a rename names the old table
+    again only once it is renamed back). A table rename is applied to the
+    bodies of functions that depend on the table (only SQL-standard bodies
+    do), so such a function does not look changed. A new column whose
+    default calls a function reading that column (one the migration
+    creates or replaces: an unchanged body cannot read a column that is
+    new) is added without the default, which is set once the function
+    exists (the down SQL drops the default first; rows the table has get
+    NULL, which a note says); a new table or
+    domain whose default or check closes such a cycle gets those parts
+    added later as rendering does (23). Views are dropped and recreated when
+    they or what they depend on change (a column type) or a constraint
+    they depend on is dropped (a primary key a view groups by, renamed),
+    with everything that depends on them, functions with a `BEGIN ATOMIC`
+    body included (one that a default, check or domain uses is left to a
+    person) and the policies of a table reading them in a subquery (as
+    they are, on a table dropped by hand; no other part of a table can
+    read a view), and a table's policies and triggers when one of
+    its columns changes type (PostgreSQL refuses while they use it). Views
+    on a column whose type change is left to a person are left too (listed),
+    since PostgreSQL refuses the change while they exist and their new
+    definitions may need it. Generated: new objects and columns, defaults
+    and nullability, `varchar`/`numeric` widening (no rewrite), enum labels
+    (added in place; removed or reordered by rebuilding the type), attributes added at the end of a composite type,
+    identity kind and options, replica identities of tables and
+    materialized views (set after a new index they use is built), sequence options, functions whose result or
+    parameters change (dropped and created when nothing uses them), and
+    dropping and recreating what holds no data. A possible rename is a question for
+    the user: a dropped column and an added one of the same type in the
+    same table (nullability, default and collation make the match
+    stronger), or a dropped table and an added one with the same columns.
+    The library returns the questions (`rename_questions`); the CLI asks on
+    a terminal, and `--rename t.old=new`, `--rename t.old=` and
+    `--no-renames` answer for scripts; unanswered questions refuse. A
+    rename is applied to the current model before diffing, replacing the
+    old name in definitions word by word (not inside string literals or
+    other quoted identifiers) where PostgreSQL rewrites it (a
+    column's: in its table and that table's partitions, partition keys
+    and generated expressions included, and in the columns other tables' foreign keys
+    reference); a wrong match only makes an
+    object look changed, so it is dropped and recreated: the up SQL creates
+    the desired definition and the down SQL the original one. Everything else that is ambiguous or loses data is listed in
+    the report and at the end of the up SQL, never guessed, and left to a
+    person: drops of tables, columns, sequences, types, schemas and
+    extensions; other type changes; collation, generated and partitioning
+    changes; a column becoming or ceasing to be an identity; data changes;
+    unsupported objects. The result is numbered files that commit one after
+    another (decision 2), so the generated migration needs no code and holds
+    no long locks: enum labels added first (PostgreSQL cannot use a label in
+    the transaction that adds it); the main changes; each new index on an
+    existing table built concurrently in a file of its own (a `'...'`
+    string holding a backslash written as `E'...'`, which the runner
+    requires outside a transaction); checks and
+    foreign keys on existing tables added `NOT VALID` (and any foreign key
+    needing one of those new unique indexes, and those dropped in the main
+    changes because the key they use is dropped there: matched by the
+    referenced columns, or all of them when a key's columns cannot be read;
+    a table dropped by hand loses them too, as its drop comes last), with a
+    `NOT VALID` check for each column becoming `NOT NULL` (named per table
+    and migration, so two shortened names never collide, and ending in
+    `_check`: PostgreSQL 18's NOT NULL constraints, not in the model, are
+    named `..._not_null` and keep the name through a column rename); then their validation and
+    `SET NOT NULL`, which a validated check spares its scan. Not for
+    partitioned tables or partitions, where PostgreSQL refuses these.
+    Removing or reordering enum labels rebuilds the type at the end of the
+    direction, when the schema is otherwise the target one (rename the old
+    type, create the new one, move columns through text, drop the old one;
+    what is left to a person is still there, so tables, columns, domains
+    and composite types dropped by hand, column types changed by hand,
+    composite types whose attributes change by hand and domains whose base
+    type or collation changes by hand count as they are in the database),
+    dropping and recreating what blocks a column's type change: on the
+    tables with a column of the type, their views, policies, triggers,
+    checks, exclusion constraints and indexes (an expression comparing two
+    such columns names no type but cannot be re-parsed while they change
+    type one after the other; a replica identity using one of those indexes
+    is set again, as dropping the index leaves the table without one); on any table, checks, indexes, column
+    defaults and policies naming the type (their stored definitions would
+    keep the old type alive) and policies naming those tables (a subquery
+    may read their columns); and foreign keys between its columns. What the later files
+    add is left out: it is created after the rebuild. The temporary name is
+    `<name>__old`, shortened at a character boundary and numbered when taken. The down SQL mirrors it: labels the up SQL removed are added back
+    in its first file, and a rebuild with the old labels runs last, after
+    the originals are restored, so an added label is undone too (only when
+    the up SQL rebuilt the type does its down SQL add removed labels back).
+    Domains, composite types and partitioned tables using the enum,
+    functions using it or depending on its tables, and generated columns on
+    those tables leave the rebuild to a person. Materialized views the
+    rebuild drops are created again with data in creation order, not
+    through `render::refreshes` (a documented limit: one reading another
+    through a function can fail, which the check of the generated SQL
+    shows, and an unpopulated one ends up filled). Before
+    anything is written, the up SQL runs on a fresh build and the schema is
+    compared with the desired one, and the down SQL must restore the
+    build's schema; when work is left to a person, what is left may differ
+    only by what a diff of it cannot generate either (a warning), so a
+    generated statement missing next to a manual change still fails. The draft then goes through `verify` like any
+    migration.
 
 ## Code structure
 
@@ -392,7 +746,7 @@ CREATE TABLE migration_state (
     migration_id text NOT NULL UNIQUE,
     checksum     bytea NOT NULL,
     direction    text NOT NULL,      -- up | down
-    phase        text NOT NULL,      -- pre_done | code_done | post_done | aborting
+    phase        text NOT NULL,      -- pre_file_<n> | pre_done | code_done | post_file_<n> | post_done | aborting
     checkpoint   jsonb
 );
 CREATE TABLE migration_event_log (
@@ -400,7 +754,7 @@ CREATE TABLE migration_event_log (
     event_number bigint GENERATED ALWAYS AS IDENTITY UNIQUE,   -- order of events
     migration_id text NOT NULL,
     direction    text NOT NULL,
-    event        text NOT NULL,       -- pre_done, code_done, completed, abort_started, aborted, stamped
+    event        text NOT NULL,       -- file_started, file_done, pre_done, code_done, completed, abort_started, aborted, stamped, recognised
     detail       text                 -- e.g. tables receiving new xmin
 );
 ```

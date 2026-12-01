@@ -33,15 +33,21 @@ use std::sync::Arc;
 
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use sqlx::postgres::PgConnectOptions;
+use sqlx::{Connection, PgConnection};
 
+use crate::adoption::SchemaAdoption;
 use crate::catalog::MigrationCatalog;
 use crate::dependencies::DependencyGraph;
 use crate::error::{Error, FileContext, printable};
+use crate::generation::MigrationGeneration;
 use crate::migration::MigrationId;
 use crate::plan::ReachabilityReport;
+use crate::release::DEVELOPMENT_RELEASE;
 use crate::release_cut::ReleaseCut;
 use crate::release_retire::{ReleaseRetirement, RetireRequest};
 use crate::runner::{Runner, RunnerBuilder, RunnerOptions, StartupPolicy};
+use crate::schema::{DatabaseSchema, RenameAnswer, RenameQuestion, SchemaDiffOptions, SchemaFormat};
+use crate::schema_check::SchemaCheck;
 use crate::selection::{SelectionProposal, SelectionRequest, VerifiedSelection};
 use crate::squash::{ExecutableSquash, SquashProposal, SquashRequest, VerifiedSquash};
 use crate::verify::{
@@ -122,6 +128,13 @@ enum OperationCommand {
         to: Option<String>,
         #[command(flatten)]
         maintenance: MaintenanceArguments,
+        #[command(flatten)]
+        schema_checks: SchemaCheckArguments,
+    },
+    /// Show a schema, or check the database's schema against its release's expected schema.
+    Schema {
+        #[command(subcommand)]
+        action: SchemaAction,
     },
     /// Revert, newest first, every migration that is not part of an earlier release.
     Downgrade {
@@ -161,6 +174,68 @@ enum OperationCommand {
     },
 }
 
+#[derive(Subcommand)]
+enum SchemaAction {
+    /// Show the database's schema (or a release's expected schema, or a schema file) as JSON, YAML or SQL.
+    Show {
+        /// Show this release's expected schema instead of the database's.
+        #[arg(long, conflicts_with = "file")]
+        release: Option<String>,
+        /// Show this schema file (JSON or YAML) instead of the database's.
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// `json`, `yaml` or `sql`.
+        #[arg(long, default_value = "json", value_parser = parse_schema_format)]
+        format: SchemaFormat,
+        /// Write it to this file instead of printing it.
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Compare the database's schema with the expected schema of the release it is at (exits 1 when
+    /// they differ).
+    Verify,
+}
+
+/// `json`, `yaml` or `sql`.
+fn parse_schema_format(text: &str) -> Result<SchemaFormat, String> {
+    SchemaFormat::parse(text).ok_or_else(|| "expected json, yaml or sql".to_owned())
+}
+
+/// `off`, `warn` or `refuse`.
+fn parse_schema_check(text: &str) -> Result<SchemaCheck, String> {
+    match text {
+        "off" => Ok(SchemaCheck::NotChecked),
+        "warn" => Ok(SchemaCheck::Warn),
+        "refuse" => Ok(SchemaCheck::Refuse),
+        _ => Err("expected off, warn or refuse".to_owned()),
+    }
+}
+
+/// Schema checks around an upgrade; flags that are not given keep the program's [`RunnerOptions`].
+#[derive(Args)]
+struct SchemaCheckArguments {
+    /// Compare the schema with the release's expected schema before the upgrade: `off`, `warn` or
+    /// `refuse` (default: off, or what the program configured).
+    #[arg(long, value_parser = parse_schema_check)]
+    schema_check_before: Option<SchemaCheck>,
+    /// Compare the schema with the target's expected schema after the upgrade: `off`, `warn` or
+    /// `refuse`.
+    #[arg(long, value_parser = parse_schema_check)]
+    schema_check_after: Option<SchemaCheck>,
+}
+
+impl SchemaCheckArguments {
+    fn configure(&self, mut runner: RunnerBuilder) -> RunnerBuilder {
+        if let Some(check) = self.schema_check_before {
+            runner = runner.schema_check_before_upgrade(check);
+        }
+        if let Some(check) = self.schema_check_after {
+            runner = runner.schema_check_after_upgrade(check);
+        }
+        runner
+    }
+}
+
 /// Commands for the project's developers: they need the migrations source
 /// directory or scratch databases.
 #[derive(Subcommand)]
@@ -183,6 +258,44 @@ enum DevelopmentCommand {
     Squash {
         #[command(subcommand)]
         action: SquashAction,
+    },
+    /// Start the migration set from a database that has no migrations: its schema becomes the first
+    /// development migration, checked on a scratch database before it is written. Then `release cut`
+    /// and `stamp` each existing database.
+    Adopt {
+        /// The database to adopt (only read). Prefer the environment variable for a password.
+        #[arg(long, env = "SQLX_SCHEMA_ADOPT_FROM_URL", hide_env_values = true)]
+        from: String,
+        /// The migration's description.
+        #[arg(long, default_value = "baseline")]
+        name: String,
+        #[command(flatten)]
+        location: MigrationsLocation,
+        #[command(flatten)]
+        server: ScratchServerArguments,
+    },
+    /// Write a development migration that turns what the development migrations build into the schema
+    /// of a database changed by hand (checked on a scratch database). A dropped column and an added one
+    /// of the same type may be a rename: it asks, or takes --rename / --no-renames.
+    Generate {
+        /// The database with the desired schema (only read). Prefer the environment variable for a
+        /// password.
+        #[arg(long, env = "SQLX_SCHEMA_GENERATE_FROM_URL", hide_env_values = true)]
+        from: String,
+        /// The migration's description, e.g. `add_phone`.
+        #[arg(long)]
+        name: String,
+        /// A dropped column or table that was renamed, e.g. `person.full_name=display_name`, or
+        /// `person.full_name=` when it was not (repeat for several).
+        #[arg(long = "rename")]
+        renames: Vec<String>,
+        /// Every dropped column and table not named with --rename was dropped, not renamed.
+        #[arg(long)]
+        no_renames: bool,
+        #[command(flatten)]
+        location: MigrationsLocation,
+        #[command(flatten)]
+        server: ScratchServerArguments,
     },
     /// Releases: cut development into a release, retire end-of-life releases, or build a release from
     /// chosen migrations plus what they need (a main-line patch or a backport, as a reviewed proposal).
@@ -653,6 +766,37 @@ impl CommandExecution {
                 Ok(if report.has_failures() { ExitCode::FAILURE } else { ExitCode::SUCCESS })
             }
             DevelopmentCommand::Squash { action } => self.squash(action).await,
+            DevelopmentCommand::Adopt { from, name, location, server } => {
+                let layout = location.layout(&self.catalog)?;
+                let verification = server.resolve(VerificationChecks::NONE)?;
+                let source = capture_schema(&from).await?;
+                let verifier = verification.start(self.catalog.clone(), self.hooks.clone()).await?;
+                let result = SchemaAdoption::adopt(&verifier, &self.catalog, &layout, &source, &name).await;
+                let adopted = shut_down(verifier, result).await?;
+                println!("{adopted}");
+                Ok(ExitCode::SUCCESS)
+            }
+            DevelopmentCommand::Generate { from, name, renames, no_renames, location, server } => {
+                let layout = location.layout(&self.catalog)?;
+                let verification = server.resolve(VerificationChecks::NONE)?;
+                let mut options = SchemaDiffOptions { no_renames, ..Default::default() };
+                for rename in &renames {
+                    options.renames.push(RenameAnswer::parse(rename).ok_or_else(|| {
+                        Error::refused(format!("--rename {rename}: expected [schema.]table.column=new_name"))
+                    })?);
+                }
+                let desired = capture_schema(&from).await?;
+                let verifier = verification.start(self.catalog.clone(), self.hooks.clone()).await?;
+                let result = async {
+                    let generation = MigrationGeneration::prepare(&verifier, &self.catalog, &layout, desired).await?;
+                    ask_renames(&generation.rename_questions(), &mut options)?;
+                    generation.write(&verifier, &self.catalog, &layout, &name, &options).await
+                }
+                .await;
+                let generated = shut_down(verifier, result).await?;
+                println!("{generated}");
+                Ok(ExitCode::SUCCESS)
+            }
             DevelopmentCommand::Release { action } => self.release(action).await,
         }
     }
@@ -666,8 +810,8 @@ impl CommandExecution {
             OperationCommand::Status => self.print_status().await,
             OperationCommand::Check { to } => self.check(to.as_deref()).await,
             OperationCommand::Plan { to } => self.print_plan(to.as_deref()).await,
-            OperationCommand::Upgrade { to, maintenance } => {
-                let runner = self.maintenance_runner(&maintenance)?;
+            OperationCommand::Upgrade { to, maintenance, schema_checks } => {
+                let runner = schema_checks.configure(maintenance.configure(self.runner_builder()?)).build()?;
                 let outcome = match to {
                     Some(release) => runner.upgrade_to(release).await?,
                     None => runner.upgrade().await?,
@@ -693,6 +837,7 @@ impl CommandExecution {
                 println!("{}", self.maintenance_runner(&maintenance)?.abort().await?);
                 Ok(ExitCode::SUCCESS)
             }
+            OperationCommand::Schema { action } => self.schema(action).await,
             OperationCommand::Stamp { release, server, maintenance } => {
                 let runner = self.maintenance_runner(&maintenance)?;
                 let verification = server.resolve(VerificationChecks::NONE)?;
@@ -704,6 +849,53 @@ impl CommandExecution {
                 }
                 println!("stamped the database as {release}");
                 Ok(ExitCode::SUCCESS)
+            }
+        }
+    }
+
+    async fn schema(&self, action: SchemaAction) -> Result<ExitCode, Error> {
+        match action {
+            SchemaAction::Show { release, file, format, output } => {
+                let schema = match (release, file) {
+                    (Some(release), _) => {
+                        let name = self
+                            .catalog
+                            .find_release(&release)
+                            .ok_or_else(|| Error::refused(format!("unknown release `{release}`")))?;
+                        let expected = self.catalog.tree().release(name).expected_schema.ok_or_else(|| {
+                            Error::refused(format!("{name} has no expected schema (it was cut before sqlx-schema 0.3)"))
+                        })?;
+                        expected.read().map_err(|error| Error::refused(error.to_string()))?
+                    }
+                    (None, Some(path)) => {
+                        let format = SchemaFormat::of_path(&path)
+                            .ok_or_else(|| Error::refused(format!("{}: name a .json or .yaml file", path.display())))?;
+                        let text = std::fs::read_to_string(&path).at(&path)?;
+                        DatabaseSchema::from_text(format, &text)
+                            .map_err(|error| Error::refused(format!("{}: {error}", path.display())))?
+                    }
+                    (None, None) => {
+                        let options = self.runner_builder()?.build()?.connect_options().clone();
+                        let mut connection = PgConnection::connect_with(&options).await?;
+                        let schema = DatabaseSchema::capture(&mut connection).await;
+                        let _ = connection.close().await;
+                        schema?
+                    }
+                };
+                let text = schema.to_text(format).map_err(|error| Error::refused(error.to_string()))?;
+                match output {
+                    Some(path) => {
+                        std::fs::write(&path, text).at(&path)?;
+                        println!("wrote {}", path.display());
+                    }
+                    None => print!("{}", printable_text(&text)),
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            SchemaAction::Verify => {
+                let verification = self.runner()?.verify_schema().await?;
+                println!("{verification}");
+                Ok(if verification.has_differences() { ExitCode::FAILURE } else { ExitCode::SUCCESS })
             }
         }
     }
@@ -827,7 +1019,7 @@ impl CommandExecution {
                     );
                     return Ok(ExitCode::FAILURE);
                 }
-                let retired = retirement.apply(&self.catalog)?;
+                let retired = retirement.apply(&self.catalog, report.built_schema("squash"))?;
                 println!("\n{retired}");
                 println!("rebuild to use it; databases before {into} must upgrade with an older build first");
                 Ok(ExitCode::SUCCESS)
@@ -843,7 +1035,10 @@ impl CommandExecution {
                     eprintln!("error: the build fails verification; {release_name} was not cut");
                     return Ok(ExitCode::FAILURE);
                 }
-                let cut = ReleaseCut::plan(&self.catalog, &layout, &release_name, squash_records)?.apply()?;
+                let Some(built) = report.built_schema(DEVELOPMENT_RELEASE) else {
+                    return Err(Error::Verification("the development migrations were not built".to_owned()));
+                };
+                let cut = ReleaseCut::plan(&self.catalog, &layout, &release_name, squash_records)?.apply(built)?;
                 println!("\n{cut}");
                 println!("rebuild to use it; branch for {release_name} from this commit");
                 Ok(ExitCode::SUCCESS)
@@ -939,6 +1134,59 @@ impl CommandExecution {
         let report = verifier.verify_squash(squash).await;
         shut_down(verifier, report).await
     }
+}
+
+/// The schema of the database at `url`, read without changing anything.
+async fn capture_schema(url: &str) -> Result<DatabaseSchema, Error> {
+    let mut connection = PgConnection::connect_with(&PgConnectOptions::from_str(url)?).await?;
+    let schema = DatabaseSchema::capture(&mut connection).await;
+    let _ = connection.close().await;
+    Ok(schema?)
+}
+
+/// Ask on the terminal about each rename question no option answered.
+/// Without a terminal nothing is asked: generating then refuses and names
+/// the options that answer.
+fn ask_renames(questions: &[RenameQuestion], options: &mut SchemaDiffOptions) -> Result<(), Error> {
+    use std::io::{BufRead, IsTerminal, Write};
+    if options.no_renames || !std::io::stdin().is_terminal() {
+        return Ok(());
+    }
+    let stdin = std::io::stdin();
+    for question in questions {
+        if options.renames.iter().any(|answer| question.is_answered_by(answer)) {
+            continue;
+        }
+        loop {
+            print!(
+                "{}
+  the new name, or Enter if it was not renamed: ",
+                printable(&question.to_string())
+            );
+            std::io::stdout().flush().map_err(|error| Error::refused(error.to_string()))?;
+            let mut line = String::new();
+            if stdin.lock().read_line(&mut line).map_err(|error| Error::refused(error.to_string()))? == 0 {
+                return Ok(()); // End of input: left unanswered.
+            }
+            let answer = line.trim();
+            if answer.is_empty() || question.candidates.iter().any(|candidate| candidate.name == answer) {
+                options.renames.push(RenameAnswer {
+                    dropped: question.subject(),
+                    renamed_to: (!answer.is_empty()).then(|| answer.to_owned()),
+                });
+                break;
+            }
+            println!("  `{}` is not one of the added names", printable(answer));
+        }
+    }
+    Ok(())
+}
+
+/// `text` with control characters escaped, except line breaks and tabs
+/// (SQL and files keep their layout; names read from a database cannot
+/// steer the terminal).
+fn printable_text(text: &str) -> String {
+    text.split('\t').map(printable).collect::<Vec<_>>().join("\t")
 }
 
 /// Shuts `verifier` down and returns `result`. A failed clean-up (e.g. a

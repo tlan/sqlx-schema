@@ -20,7 +20,7 @@
 //!   migrations/
 //!     rel/R2/0004_split_name/
 //!       up.pre.sql            pre phase of the up direction
-//!       up.pre.2.sql          more pre files run in order of their number
+//!       up.pre.2.sql          more pre files, each committing on its own, in order of their number
 //!       up.post.sql           post phase (optional)
 //!       up.abort.sql          undoes the up pre phase when a half-done migration is aborted (optional)
 //!       down.pre.sql          the same for the down direction (optional)
@@ -358,8 +358,25 @@ impl MigrationsSource {
             .map(|(release, folder)| {
                 let parent =
                     release.parent.as_ref().map_or_else(|| "None".to_owned(), |parent| format!("Some({parent:?})"));
+                let expected_schema = folder.expected_schema.as_ref().map_or_else(String::new, |files| {
+                    let (path, format) = &files.schema;
+                    let format = match format {
+                        sqlx_schema_layout::SchemaFileFormat::Json => "Json",
+                        sqlx_schema_layout::SchemaFileFormat::Yaml => "Yaml",
+                    };
+                    let sql = files.sql.as_ref().map_or_else(
+                        || "::core::option::Option::None".to_owned(),
+                        |sql| format!("::core::option::Option::Some(::core::include_str!({:?}))", path_text(sql)),
+                    );
+                    format!(
+                        ".with_expected_schema(::sqlx_schema::ExpectedSchema {{ \
+                         format: ::sqlx_schema::schema::SchemaFormat::{format}, \
+                         text: ::core::include_str!({:?}), sql: {sql} }})",
+                        path_text(path)
+                    )
+                });
                 format!(
-                    "::sqlx_schema::ReleaseDefinition::released({:?}, {parent}, {})",
+                    "::sqlx_schema::ReleaseDefinition::released({:?}, {parent}, {}){expected_schema}",
                     release.name,
                     ids(&folder.migrations)
                 )

@@ -95,7 +95,20 @@ pub enum Error {
         /// The release the database was to be stamped as.
         release: ReleaseName,
         /// How the schemas differ.
-        comparison: Box<crate::verify::SchemaComparison>,
+        comparison: Box<crate::schema::SchemaComparison>,
+    },
+
+    /// The database's schema differs from its release's expected schema and
+    /// [`SchemaCheck::Refuse`](crate::SchemaCheck::Refuse) was chosen. Before
+    /// an upgrade nothing ran; after one, `applied` ran and committed.
+    #[error("{}", schema_drift_message(*moment, verification, applied))]
+    SchemaDrift {
+        /// When it was checked.
+        moment: crate::SchemaCheckMoment,
+        /// The comparison.
+        verification: Box<crate::SchemaVerification>,
+        /// Migrations the upgrade applied before the check (after an upgrade).
+        applied: Vec<MigrationId>,
     },
 
     /// A half-done migration blocks the command; resume or abort it first.
@@ -298,6 +311,20 @@ pub(crate) fn printable(text: &str) -> String {
             }
         })
         .collect()
+}
+
+fn schema_drift_message(
+    moment: crate::SchemaCheckMoment,
+    verification: &crate::SchemaVerification,
+    applied: &[MigrationId],
+) -> String {
+    let done = if applied.is_empty() {
+        "nothing was changed".to_owned()
+    } else {
+        let applied: Vec<&str> = applied.iter().map(|migration| migration.as_str()).collect();
+        format!("the upgrade applied {} first", applied.join(", "))
+    };
+    format!("{moment}, {verification}; {done}")
 }
 
 #[cfg(test)]

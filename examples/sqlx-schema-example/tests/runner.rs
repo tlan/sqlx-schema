@@ -202,6 +202,10 @@ async fn power_loss_during_the_code_phase_can_be_resumed() {
     let slow =
         database.runner_with_fault(FaultInjector::delay_batches(SPLIT_NAME, Direction::Up, Duration::from_millis(400)));
     let task = tokio::spawn(async move { slow.upgrade().await });
+    // Watch the table only once the runner has passed its maintenance check
+    // (its second connection, to run the migration, comes after it): a
+    // watching query running during the check counts as a session in use.
+    database.wait_for_sessions(2).await;
     let started = Instant::now();
     while database.try_count("SELECT count(*) FROM person WHERE first_name IS NOT NULL").await.unwrap_or(0) == 0 {
         if task.is_finished() {

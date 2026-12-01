@@ -421,8 +421,9 @@ impl SelectionProposal {
             .releases()
             .iter()
             .filter(|release| release.kind == crate::release::ReleaseKind::Released)
-            .map(|release| {
-                ReleaseDefinition::released(
+            .map(|release| ReleaseDefinition {
+                expected_schema: release.expected_schema,
+                ..ReleaseDefinition::released(
                     release.name.as_str(),
                     release.parent.map(|parent| parent.as_str()),
                     leak_list(&ids(&release.migrations)),
@@ -557,11 +558,23 @@ impl SelectionProposal {
         let directory = self.directory();
         let temporary_settings = directory.join(".settings.new");
         let copied_migrations: Vec<String> = outcome.copies.iter().map(|(id, _)| id.clone()).collect();
+        // A verified release gets the expected schema its verification built.
+        let schema_files = match verified.and_then(|verified| verified.report.built_schema(&release_name)) {
+            Some(built) => {
+                let settings = sqlx_schema_layout::Settings::parse(&outcome.new_settings_text)
+                    .map_err(|error| Error::refused(error.problems.join("; ")))?;
+                crate::release_cut::expected_schema_files(&self.layout, &release_name, &settings.schema, built)?
+            }
+            None => Vec::new(),
+        };
         FileChanges::apply_all_or_nothing(
             &format!("accepting the release proposal for {release_name}"),
             |changes| {
                 for (from, to) in &moves {
                     changes.rename(from, to)?;
+                }
+                for (path, text) in &schema_files {
+                    changes.create_file(path, text)?;
                 }
                 changes.replace_file(&outcome.settings_path, &outcome.new_settings_text, &temporary_settings)
             },

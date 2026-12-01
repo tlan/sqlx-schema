@@ -41,6 +41,7 @@ pg_query = { workspace = true, optional = true }
 postgresql_embedded = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
+serde_norway.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true

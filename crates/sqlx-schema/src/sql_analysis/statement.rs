@@ -19,8 +19,13 @@ const CASCADE: &str = "CASCADE also drops the objects that depend on it, which a
 const SERIAL_TYPES: [&str; 6] = ["serial", "serial4", "bigserial", "serial8", "smallserial", "serial2"];
 
 /// `SET`: only a change of the search path matters, and it is not analysed.
+/// `RESET search_path` returns to the search path every file starts with
+/// (the runner resets it before each), the one the analysis assumes; a
+/// squash puts it between the files it merges.
 fn set_variable(set: &protobuf::VariableSetStmt) -> Outcome {
-    let changes_search_path = set.name == "search_path" || (set.kind == VariableSetKind::VarResetAll as i32);
+    let resets_search_path = set.name == "search_path" && set.kind == VariableSetKind::VarReset as i32;
+    let changes_search_path =
+        (set.name == "search_path" && !resets_search_path) || (set.kind == VariableSetKind::VarResetAll as i32);
     if changes_search_path {
         Err("changing search_path changes how names resolve; not analysed".to_owned())
     } else {

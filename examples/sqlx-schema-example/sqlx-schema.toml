@@ -31,7 +31,7 @@ parent = "R1p1"
 parent = "R1p2"
 [releases.R2.checksums]
 0004_split_name = "9c56c92beab1b2492a2da876545b598489692c467892d97d9fc6a1bb6ed464f9"
-0005_normalize_names = "1a87300c6fdebabeab859a68d8bf12c67dcd04947331ac956321db5e0190ff16"
+0005_normalize_names = "35c77552140c89168a41fdf3be67ca4d737b9e5fb295346288b5fe0f035f3bda"
 0006_document_whitespace = "0413e7d4a45d265d693daac5e462d7788955a53847e4cf1a36bb6a2f60d4b23a"
 
 # A fix released on the R1 line after R2 shipped.

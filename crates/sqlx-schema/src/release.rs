@@ -16,6 +16,7 @@ use std::fmt;
 use sqlx_schema_layout::Problems;
 
 use crate::migration::MigrationId;
+use crate::schema::{DatabaseSchema, SchemaFileError, SchemaFormat};
 
 /// Name of the release that holds unreleased migrations.
 pub const DEVELOPMENT_RELEASE: &str = "development";
@@ -65,16 +66,45 @@ pub struct ReleaseDefinition {
     pub kind: ReleaseKind,
     /// Migrations this release adds, in the order they run.
     pub migrations: &'static [&'static str],
+    /// Its expected schema, written when it was cut; `None` for
+    /// development and for releases cut before sqlx-schema 0.3.
+    pub expected_schema: Option<ExpectedSchema>,
+}
+
+/// A release's expected schema as embedded by
+/// [`catalog!`](crate::catalog): the text of its `schema.json` or
+/// `schema.yaml` (and of `schema.sql`, the same schema rendered for review).
+#[derive(Clone, Copy, Debug)]
+pub struct ExpectedSchema {
+    /// JSON or YAML.
+    pub format: SchemaFormat,
+    /// The file's text.
+    pub text: &'static str,
+    /// The text of `schema.sql`, when the release has one.
+    pub sql: Option<&'static str>,
+}
+
+impl ExpectedSchema {
+    /// The schema the file describes.
+    pub fn read(&self) -> Result<DatabaseSchema, SchemaFileError> {
+        DatabaseSchema::from_text(self.format, self.text)
+    }
 }
 
 impl ReleaseDefinition {
+    /// The release with its expected schema.
+    pub const fn with_expected_schema(mut self, schema: ExpectedSchema) -> Self {
+        self.expected_schema = Some(schema);
+        self
+    }
+
     /// A shipped release.
     pub const fn released(
         name: &'static str,
         parent: Option<&'static str>,
         migrations: &'static [&'static str],
     ) -> Self {
-        ReleaseDefinition { name, parent, kind: ReleaseKind::Released, migrations }
+        ReleaseDefinition { name, parent, kind: ReleaseKind::Released, migrations, expected_schema: None }
     }
 
     /// The unreleased work on top of `parent` (exactly one per catalog).
@@ -84,13 +114,20 @@ impl ReleaseDefinition {
             parent: Some(parent),
             kind: ReleaseKind::Development,
             migrations,
+            expected_schema: None,
         }
     }
 
     /// The unreleased work of a project that has no release yet: the only
     /// release of its catalog, building on an empty database.
     pub const fn first_development(migrations: &'static [&'static str]) -> Self {
-        ReleaseDefinition { name: DEVELOPMENT_RELEASE, parent: None, kind: ReleaseKind::Development, migrations }
+        ReleaseDefinition {
+            name: DEVELOPMENT_RELEASE,
+            parent: None,
+            kind: ReleaseKind::Development,
+            migrations,
+            expected_schema: None,
+        }
     }
 }
 
@@ -166,6 +203,8 @@ pub struct Release {
     pub migrations: Vec<MigrationId>,
     /// Position in the declaration list (release order).
     pub declaration_order: usize,
+    /// Its expected schema, if it has one.
+    pub expected_schema: Option<ExpectedSchema>,
 }
 
 /// The validated release tree. Built by [`crate::MigrationCatalog`].
@@ -311,6 +350,7 @@ impl ReleaseTreeBuilder {
                 children: Vec::new(),
                 migrations: definition.migrations.iter().map(|id| MigrationId::new(id)).collect(),
                 declaration_order: order,
+                expected_schema: definition.expected_schema,
             });
         }
     }

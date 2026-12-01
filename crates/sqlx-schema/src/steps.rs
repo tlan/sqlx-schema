@@ -56,11 +56,16 @@ impl Steps {
                 Step::Sql(sql) => {
                     let mut transaction = connection.begin().await?;
                     crate::executor::run_sql_file(&mut transaction, &SqlFile { file_name: "merged step", sql }).await?;
+                    // Recorded by the session's own role, whatever the SQL set.
+                    crate::executor::reset_session(&mut transaction).await?;
                     context.save_step(&mut transaction, index + 1).await?;
                     transaction.commit().await?;
                     context.batch_committed().await?;
                 }
                 Step::Code(factory) => {
+                    // As the original's code ran: with the session's own role
+                    // and search_path, whatever the SQL step before set.
+                    crate::executor::reset_session(connection).await?;
                     if let Some(factory) = factory {
                         let code = factory();
                         let step_context = context.for_step(index);
@@ -71,6 +76,7 @@ impl Steps {
                     }
                     if !single_transaction {
                         let mut transaction = connection.begin().await?;
+                        crate::executor::reset_session(&mut transaction).await?;
                         context.save_step(&mut transaction, index + 1).await?;
                         transaction.commit().await?;
                     }
@@ -90,6 +96,48 @@ impl MigrationCode for Steps {
     async fn down(&self, connection: &mut PgConnection, context: &MigrationContext) -> MigrationCodeResult {
         self.run(self.down, Direction::Down, connection, context).await
     }
+
+    fn merged_steps(&self) -> Option<Steps> {
+        Some(*self)
+    }
+}
+
+/// How deep merged code may nest (a squash of a squash's result nests one
+/// level per squash); deeper is taken for code that contains itself.
+const MAXIMUM_NESTING: usize = 64;
+
+/// The SQL of the merged steps of `code` in `direction`, in the order it
+/// runs, one text per SQL step, from merged code nested in its steps too;
+/// empty for code that is not merged (it has no SQL of its own).
+pub(crate) fn merged_sql(
+    code: Option<MigrationCodeFactory>,
+    direction: Direction,
+) -> Result<Vec<&'static str>, String> {
+    fn collect(
+        code: Option<MigrationCodeFactory>,
+        direction: Direction,
+        depth: usize,
+        sql: &mut Vec<&'static str>,
+    ) -> Result<(), String> {
+        let Some(steps) = code.and_then(|factory| factory().merged_steps()) else { return Ok(()) };
+        if depth >= MAXIMUM_NESTING {
+            return Err(format!("its merged code nests more than {MAXIMUM_NESTING} levels deep"));
+        }
+        let steps = match direction {
+            Direction::Up => steps.up,
+            Direction::Down => steps.down,
+        };
+        for step in steps {
+            match step {
+                Step::Sql(text) => sql.push(text),
+                Step::Code(inner) => collect(*inner, direction, depth + 1, sql)?,
+            }
+        }
+        Ok(())
+    }
+    let mut sql = Vec::new();
+    collect(code, direction, 0, &mut sql)?;
+    Ok(sql)
 }
 
 /// Steps built at run time (a squash proposal being verified), by migration:

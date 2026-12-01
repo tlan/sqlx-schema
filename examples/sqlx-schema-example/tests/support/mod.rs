@@ -324,6 +324,30 @@ impl TestDatabase {
         }
         administration.close().await.unwrap();
     }
+
+    /// Wait until at least `count` client sessions are connected to this
+    /// database, watching from the server's administration database so the
+    /// watching adds no session of its own (a runner counts a busy session
+    /// as one keeping the database out of maintenance mode).
+    pub async fn wait_for_sessions(&self, count: i64) {
+        let mut administration = PgConnection::connect_with(&self.server.administration()).await.unwrap();
+        let started = Instant::now();
+        loop {
+            let sessions: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = $1 AND backend_type = 'client backend'",
+            )
+            .bind(&self.name)
+            .fetch_one(&mut administration)
+            .await
+            .unwrap();
+            if sessions >= count {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(20), "the sessions did not come");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        administration.close().await.unwrap();
+    }
 }
 
 impl Drop for TestDatabase {

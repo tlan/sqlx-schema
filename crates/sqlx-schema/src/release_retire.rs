@@ -7,7 +7,8 @@
 //! `--retire` (end of life too), and records what the baseline replaced, so
 //! databases at R2 or later recognise it. A fresh database is empty, so the
 //! baseline is the migrations' SQL without their Rust code (which converts
-//! data there is none of); verification compares it with the full history
+//! data there is none of), the SQL between the steps of a squash's merged
+//! code (in its code file only) included; verification compares it with the full history
 //! from an empty database, schema and data, and refuses a difference (such as
 //! reference data written by code).
 
@@ -16,8 +17,8 @@ use std::path::PathBuf;
 
 use sqlx_schema_layout::code::{CodeDirectory, declared_module};
 use sqlx_schema_layout::{
-    ChecksumEntry, LoadedDirectionFiles, LoadedMigration, LoadedSqlFile, MigrationsLayout, RecordKind,
-    ReplacedMigrations, SettingsEditor, SquashRecord,
+    ChecksumEntry, LoadedDirectionFiles, LoadedMigration, MigrationsLayout, RecordKind, ReplacedMigrations,
+    SettingsEditor, SquashRecord,
 };
 
 use crate::catalog::MigrationCatalog;
@@ -25,6 +26,7 @@ use crate::error::{Error, FileContext};
 use crate::file_changes::FileChanges;
 use crate::migration::{Direction, Migration, MigrationId};
 use crate::release::{ReleaseKind, ReleaseName};
+use crate::schema::DatabaseSchema;
 use crate::squash::{ExecutableSquash, SquashDraft};
 
 /// What to retire.
@@ -136,18 +138,16 @@ impl ReleaseRetirement {
         let prefix = first.as_str().split_once('_').map_or(first.as_str(), |(prefix, _)| prefix);
         let baseline_id = format!("{prefix}_baseline");
         layout.naming.order_key(&baseline_id).map_err(Error::refused)?;
-        let file = |name: &str, sql: String| LoadedDirectionFiles {
-            pre: vec![LoadedSqlFile { file_name: name.to_owned(), sql }],
-            ..LoadedDirectionFiles::default()
-        };
-        let down = migrations.iter().all(|migration| migration.is_reversible()).then(|| {
+        let down = if migrations.iter().all(|migration| migration.is_reversible()) {
             let reversed: Vec<&Migration> = migrations.iter().rev().copied().collect();
-            file("down.pre.sql", SquashDraft::concatenate(&reversed, Direction::Down))
-        });
+            baseline_files(&reversed, Direction::Down)?
+        } else {
+            LoadedDirectionFiles::default()
+        };
         let baseline = LoadedMigration {
             migration_id: baseline_id.clone(),
-            up: file("up.pre.sql", SquashDraft::concatenate(&migrations, Direction::Up)),
-            down: down.unwrap_or_default(),
+            up: baseline_files(&migrations, Direction::Up)?,
+            down,
             depends_on: Vec::new(),
             copy_of: None,
         };
@@ -267,8 +267,11 @@ impl ReleaseRetirement {
     /// settings file is replaced. First the retirement is planned again from
     /// the files as they are now: it refuses when anything changed since it
     /// was planned (an edit during the verification would otherwise go
-    /// unverified, or be deleted with the retired files).
-    pub fn apply(self, catalog: &MigrationCatalog) -> Result<RetiredReleases, Error> {
+    /// unverified, or be deleted with the retired files). `into` keeps its
+    /// expected schema file; one cut before sqlx-schema 0.3 has none and
+    /// gets `built` (the schema of the history the baseline replaces,
+    /// [`VerificationReport::built_schema`](crate::verify::VerificationReport::built_schema)`("squash")`).
+    pub fn apply(self, catalog: &MigrationCatalog, built: Option<&DatabaseSchema>) -> Result<RetiredReleases, Error> {
         let now = ReleaseRetirement::plan(catalog, &self.layout, &self.request)?;
         if now.new_settings_text != self.new_settings_text
             || now.baseline != self.baseline
@@ -359,6 +362,14 @@ impl ReleaseRetirement {
         }
         let settings_path = self.layout.settings_path();
         let baseline_target = into_folder.join(&self.baseline.migration_id);
+        let schema_files = match built {
+            Some(built) if catalog.tree().release(self.into).expected_schema.is_none() => {
+                let settings = sqlx_schema_layout::Settings::parse(&self.new_settings_text)
+                    .map_err(|error| Error::refused(error.problems.join("; ")))?;
+                crate::release_cut::expected_schema_files(&self.layout, self.into.as_str(), &settings.schema, built)?
+            }
+            _ => Vec::new(),
+        };
         let result = FileChanges::apply_all_or_nothing(
             &format!("retiring the releases before {}", self.into),
             |changes| {
@@ -366,6 +377,9 @@ impl ReleaseRetirement {
                     changes.rename(from, to)?;
                 }
                 changes.rename(&baseline_staged, &baseline_target)?;
+                for (path, text) in &schema_files {
+                    changes.create_file(path, text)?;
+                }
                 if let Some(text) = &module_text {
                     changes.replace_file(&module_file, text, &holding.join("mod.rs.new"))?;
                 }
@@ -433,6 +447,24 @@ fn inherited_code(
     Ok(pairs)
 }
 
+/// The baseline's files in `direction`: the SQL of `migrations` (in the
+/// order they run in it) without their code, as numbered pre files that
+/// commit where the originals commit, as a squash makes them, so a
+/// statement that runs outside a transaction stays alone in its file and a
+/// label added to an enum commits before what may use it. The SQL between
+/// the steps of a squash's merged code is in its code file only; it comes
+/// in the code's place, a file per step.
+fn baseline_files(migrations: &[&Migration], direction: Direction) -> Result<LoadedDirectionFiles, Error> {
+    let prefix = match direction {
+        Direction::Up => "up",
+        Direction::Down => "down",
+    };
+    Ok(LoadedDirectionFiles {
+        pre: crate::squash::numbered_files(prefix, "pre", &SquashDraft::sql_files(migrations, direction)?),
+        ..LoadedDirectionFiles::default()
+    })
+}
+
 /// Whether the holding folder may be deleted after `result`: unless the
 /// changes failed and could not all be undone, in which case the error tells
 /// the user to move files back from it by hand.
@@ -477,5 +509,144 @@ mod tests {
         assert!(holding_can_go(&Ok(())));
         assert!(holding_can_go(&failed(sqlx_schema_layout::Problems::new())), "everything was undone");
         assert!(!holding_can_go(&failed(sqlx_schema_layout::Problems::one("move x back to y: denied"))));
+    }
+
+    #[test]
+    fn the_baseline_keeps_statements_outside_a_transaction_alone_and_labels_committed() {
+        use crate::catalog::{CatalogDefinition, EmbeddedMigrations};
+        use crate::migration::{DirectionFiles, EmbeddedMigration, SqlFile};
+        use crate::release::ReleaseDefinition;
+        const fn migration(id: &'static str, up: &'static [SqlFile], down: &'static [SqlFile]) -> EmbeddedMigration {
+            EmbeddedMigration {
+                id,
+                up: DirectionFiles { pre: up, post: &[], abort: None },
+                down: DirectionFiles { pre: down, post: &[], abort: None },
+                depends_on: &[],
+                copy_of: None,
+            }
+        }
+        static MIGRATIONS: &[EmbeddedMigration] = &[
+            migration(
+                "0001_table",
+                &[SqlFile {
+                    file_name: "up.pre.sql",
+                    sql: "CREATE TYPE mood AS ENUM ('sad'); CREATE TABLE t (x int);",
+                }],
+                &[SqlFile { file_name: "down.pre.sql", sql: "DROP TABLE t; DROP TYPE mood;" }],
+            ),
+            migration(
+                "0002_index",
+                &[SqlFile { file_name: "up.pre.sql", sql: "CREATE INDEX CONCURRENTLY t_x ON t (x);" }],
+                &[SqlFile { file_name: "down.pre.sql", sql: "DROP INDEX CONCURRENTLY t_x;" }],
+            ),
+            migration(
+                "0003_label",
+                &[SqlFile { file_name: "up.pre.sql", sql: "ALTER TYPE mood ADD VALUE 'ok';" }],
+                &[SqlFile { file_name: "down.pre.sql", sql: "SELECT 1;" }],
+            ),
+            migration(
+                "0004_use",
+                &[SqlFile { file_name: "up.pre.sql", sql: "CREATE TABLE u (m mood DEFAULT 'ok');" }],
+                &[SqlFile { file_name: "down.pre.sql", sql: "DROP TABLE u;" }],
+            ),
+        ];
+        static RELEASES: &[ReleaseDefinition] = &[
+            ReleaseDefinition::released("R1", None, &["0001_table", "0002_index", "0003_label", "0004_use"]),
+            ReleaseDefinition::development("R1", &[]),
+        ];
+        let catalog = MigrationCatalog::build(CatalogDefinition {
+            embedded: EmbeddedMigrations {
+                source: None,
+                migrations: MIGRATIONS,
+                releases: RELEASES,
+                satisfies: &[],
+                released_checksums: None,
+                squashed: &[],
+            },
+            migration_definitions: &[],
+        })
+        .unwrap();
+        let migrations: Vec<&Migration> =
+            MIGRATIONS.iter().map(|migration| catalog.migration(MigrationId::new(migration.id))).collect();
+        let up = baseline_files(&migrations, Direction::Up).unwrap();
+        let names: Vec<&str> = up.pre.iter().map(|file| file.file_name.as_str()).collect();
+        assert_eq!(names, ["up.pre.sql", "up.pre.2.sql", "up.pre.3.sql", "up.pre.4.sql"]);
+        for file in &up.pre {
+            assert!(crate::sql_text::outside_transaction(&file.sql).is_ok(), "{}", file.sql);
+        }
+        assert!(up.pre[1].sql.contains("CONCURRENTLY") && !up.pre[1].sql.contains("CREATE TABLE"), "{up:?}");
+        assert!(up.pre[2].sql.contains("ADD VALUE") && !up.pre[2].sql.contains("DEFAULT 'ok'"), "{up:?}");
+        let reversed: Vec<&Migration> = migrations.iter().rev().copied().collect();
+        let down = baseline_files(&reversed, Direction::Down).unwrap();
+        for file in &down.pre {
+            assert!(crate::sql_text::outside_transaction(&file.sql).is_ok(), "{}", file.sql);
+        }
+        assert_eq!(down.pre.len(), 3, "{down:?}");
+    }
+
+    #[test]
+    fn the_baseline_keeps_the_sql_between_the_steps_of_merged_code() {
+        use crate::catalog::{CatalogDefinition, EmbeddedMigrations};
+        use crate::migration::{DirectionFiles, EmbeddedMigration, MigrationDefinition, SqlFile};
+        use crate::release::ReleaseDefinition;
+        use crate::steps::{Step, Steps};
+        // A squash's result, released: code, SQL, code (itself merged), in
+        // its code file only, between the pre and post files.
+        static NESTED: &[Step] = &[Step::Code(None), Step::Sql("CREATE TABLE nested (x int);")];
+        static UP: &[Step] = &[
+            Step::Code(None),
+            Step::Sql("CREATE TABLE between (x int);"),
+            Step::Code(Some(|| Box::new(Steps::new(NESTED, &[])))),
+        ];
+        static DOWN: &[Step] = &[Step::Code(None), Step::Sql("DROP TABLE between;"), Step::Code(None)];
+        static MIGRATIONS: &[EmbeddedMigration] = &[EmbeddedMigration {
+            id: "0001_squashed",
+            up: DirectionFiles {
+                pre: &[SqlFile { file_name: "up.pre.sql", sql: "CREATE TABLE before (x int);" }],
+                post: &[SqlFile { file_name: "up.post.sql", sql: "CREATE TABLE after (x int);" }],
+                abort: None,
+            },
+            down: DirectionFiles {
+                pre: &[SqlFile { file_name: "down.pre.sql", sql: "DROP TABLE after, nested;" }],
+                post: &[SqlFile { file_name: "down.post.sql", sql: "DROP TABLE before;" }],
+                abort: None,
+            },
+            depends_on: &[],
+            copy_of: None,
+        }];
+        static RELEASES: &[ReleaseDefinition] =
+            &[ReleaseDefinition::released("R1", None, &["0001_squashed"]), ReleaseDefinition::development("R1", &[])];
+        static DEFINITIONS: &[MigrationDefinition] = &[MigrationDefinition {
+            code: Some(|| Box::new(Steps::new(UP, DOWN))),
+            ..MigrationDefinition::defaults("0001_squashed")
+        }];
+        let catalog = MigrationCatalog::build(CatalogDefinition {
+            embedded: EmbeddedMigrations {
+                source: None,
+                migrations: MIGRATIONS,
+                releases: RELEASES,
+                satisfies: &[],
+                released_checksums: None,
+                squashed: &[],
+            },
+            migration_definitions: DEFINITIONS,
+        })
+        .unwrap();
+        let migrations = [catalog.migration(MigrationId::new("0001_squashed"))];
+        // The tables the files name, in the order they name them.
+        let tables = |files: &LoadedDirectionFiles| -> Vec<&str> {
+            let sql: String = files.pre.iter().map(|file| file.sql.as_str()).collect();
+            let mut found: Vec<(usize, &str)> = ["before", "between", "nested", "after"]
+                .into_iter()
+                .filter_map(|table| sql.find(&format!("TABLE {table}")).map(|at| (at, table)))
+                .collect();
+            found.sort();
+            found.into_iter().map(|(_, table)| table).collect()
+        };
+        let up = baseline_files(&migrations, Direction::Up).unwrap();
+        assert_eq!(tables(&up), ["before", "between", "nested", "after"], "{up:?}");
+        let down = baseline_files(&migrations, Direction::Down).unwrap();
+        assert!(down.pre.iter().any(|file| file.sql.contains("DROP TABLE between;")), "{down:?}");
+        assert!(down.pre.last().is_some_and(|file| file.sql.contains("DROP TABLE before;")), "{down:?}");
     }
 }

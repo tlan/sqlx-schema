@@ -8,6 +8,11 @@
 //! development_folder = "dev"        # folder of the development migrations
 //! migrations_binary = "migrations"  # the binary the `sqlx-schema` command runs
 //!
+//! [schema]                          # each release's expected schema (written by `release cut`)
+//! format = "json"                   # or "yaml"
+//! sql = true                        # also write schema.sql, for review
+//! schemas = ["app"]                 # compare only these schemas (default: every user schema)
+//!
 //! # Releases in the order they were released. Names are free-form.
 //! [releases.R1]
 //! [releases.R1.checksums]           # recorded when the release was cut
@@ -219,6 +224,38 @@ impl RecordKind {
     }
 }
 
+/// The format of a release's expected schema file. Exhaustive on purpose:
+/// the macros convert it with a full match into the runtime's schema format.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SchemaFileFormat {
+    /// `schema.json` (the default).
+    #[default]
+    Json,
+    /// `schema.yaml`.
+    Yaml,
+}
+
+impl SchemaFileFormat {
+    /// The file's extension: `json` or `yaml`.
+    pub fn extension(self) -> &'static str {
+        match self {
+            SchemaFileFormat::Json => "json",
+            SchemaFileFormat::Yaml => "yaml",
+        }
+    }
+}
+
+/// How each release's expected schema is written (`[schema]`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SchemaSettings {
+    /// JSON or YAML.
+    pub format: SchemaFileFormat,
+    /// Also write the schema as SQL (`schema.sql`), for review.
+    pub sql: bool,
+    /// The schemas compared; empty: every user schema.
+    pub schemas: Vec<String>,
+}
+
 /// The parsed settings file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -244,6 +281,8 @@ pub struct Settings {
     pub copies: Vec<CopyEntry>,
     /// Squashed and baseline migrations, with what they replaced.
     pub squashed: Vec<SquashRecord>,
+    /// How each release's expected schema is written.
+    pub schema: SchemaSettings,
 }
 
 /// The settings file could not be read or has the wrong shape.
@@ -390,6 +429,34 @@ impl Reader {
         Some(ReleaseSettings { name: name.to_owned(), parent, checksums })
     }
 
+    fn schema_settings(&mut self, document: &DocumentMut) -> SchemaSettings {
+        let mut settings = SchemaSettings::default();
+        let Some(table) = self.table(document, "schema") else { return settings };
+        self.unknown_keys(table.iter().map(|(key, _)| key), &["format", "sql", "schemas"], "[schema]");
+        if let Some(item) = table.get("format") {
+            match item.as_str() {
+                Some("json") => settings.format = SchemaFileFormat::Json,
+                Some("yaml") => settings.format = SchemaFileFormat::Yaml,
+                _ => self.problems.push("[schema] `format` must be \"json\" or \"yaml\""),
+            }
+        }
+        if let Some(item) = table.get("sql") {
+            match item.as_bool() {
+                Some(sql) => settings.sql = sql,
+                None => self.problems.push("[schema] `sql` must be true or false"),
+            }
+        }
+        if let Some(item) = table.get("schemas") {
+            match item.as_array() {
+                Some(array) if array.iter().all(|value| value.as_str().is_some_and(|name| !name.is_empty())) => {
+                    settings.schemas = array.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+                }
+                _ => self.problems.push("[schema] `schemas` must be a list of schema names"),
+            }
+        }
+        settings
+    }
+
     fn dependencies(&mut self, migration: &str, item: &Item) -> MigrationDependencies {
         let context = format!("[dependencies] `{migration}`");
         let mut depends_on = Vec::new();
@@ -439,6 +506,7 @@ const TOP_LEVEL_KEYS: &[&str] = &[
     "satisfies",
     "copies",
     "squashed",
+    "schema",
 ];
 
 impl Settings {
@@ -600,7 +668,9 @@ impl Settings {
             }
         }
 
+        let schema = reader.schema_settings(&document);
         let settings = Settings {
+            schema,
             naming,
             released_directory,
             development_directory,

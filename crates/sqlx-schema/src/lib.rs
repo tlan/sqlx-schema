@@ -34,12 +34,15 @@
 //!
 //! The framework supports PostgreSQL 13 and newer ([`MINIMUM_SERVER_MAJOR_VERSION`]).
 
+pub mod adoption;
 mod catalog;
 mod connection;
 pub mod dependencies;
+mod development_migration;
 mod error;
 mod executor;
 mod file_changes;
+pub mod generation;
 mod leak;
 mod migration;
 mod migration_code;
@@ -49,6 +52,8 @@ mod release;
 pub mod release_cut;
 pub mod release_retire;
 mod runner;
+pub mod schema;
+mod schema_check;
 pub mod selection;
 mod server_version;
 pub mod source_check;
@@ -59,6 +64,7 @@ mod steps;
 #[cfg(feature = "cli")]
 pub mod cli;
 mod sql_analysis;
+mod sql_text;
 pub mod squash;
 pub mod verify;
 
@@ -78,13 +84,14 @@ pub use plan::{
     SkippedMigration, StrandedRelease, UpgradePlan,
 };
 pub use release::{
-    DEVELOPMENT_RELEASE, Release, ReleaseDefinition, ReleaseKind, ReleaseName, ReleaseTree, ReleasedChecksum,
-    ReplacedSet, Satisfies, Squashed,
+    DEVELOPMENT_RELEASE, ExpectedSchema, Release, ReleaseDefinition, ReleaseKind, ReleaseName, ReleaseTree,
+    ReleasedChecksum, ReplacedSet, Satisfies, Squashed,
 };
 pub use runner::{
     ChangedMigration, DatabaseStatus, HalfDoneMigration, Operation, RUNNER_APPLICATION_NAME, RunOutcome, Runner,
     RunnerBuilder, RunnerOptions, StartupPolicy, Warning,
 };
+pub use schema_check::{SchemaCheck, SchemaCheckMoment, SchemaVerification};
 pub use server_version::{MINIMUM_SERVER_MAJOR_VERSION, check_server_version};
 pub use state::{EVENT_LOG_TABLE, MigrationEvent, MigrationStateRecord, STATE_TABLE, StateTables};
 pub use steps::{Step, Steps};

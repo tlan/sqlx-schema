@@ -18,16 +18,18 @@
 //!    Upgrades across lines (a patch release to a newer major) run both
 //!    orders from the common ancestor with the same data and must give the
 //!    same schema and data, which catches backports that do not commute.
-//! 5. **Crash checks** (optional): every phased migration is crashed after its pre
-//!    phase, after its first batch and after its code, then resumed or
-//!    aborted, and the result compared with an uninterrupted run or with the
-//!    state before the migration.
+//! 5. **Crash checks** (optional): every migration that can stop half-done
+//!    is crashed between its numbered files, after its pre phase, after its
+//!    first batch, after its code and around (and partway through) a
+//!    statement that runs outside a transaction, in both directions, then
+//!    resumed or aborted, and the result compared with an uninterrupted run
+//!    or with the state before the migration.
 
 mod data;
 #[cfg(feature = "embedded")]
 mod embedded_server;
 mod hooks;
-mod schema;
+mod schema_builds;
 mod scratch_server;
 
 use std::collections::BTreeMap;
@@ -37,21 +39,26 @@ use std::sync::Arc;
 use sqlx::{Connection, PgConnection};
 use sqlx_schema_layout::Problems;
 
+pub use crate::schema::{SchemaComparison, SchemaDifference};
 pub use data::{DataDifference, DataSnapshot, XminSnapshot};
 #[cfg(feature = "embedded")]
 pub use embedded_server::{EmbeddedServer, EmbeddedServerSettings};
 pub use hooks::{DatabaseState, NoVerificationHooks, VerificationHooks};
-pub use schema::{SchemaComparison, SchemaDifference, SchemaSnapshot, TableName};
+
+/// A table, as schema and name (the schema model's [`QualifiedName`](crate::schema::QualifiedName)).
+pub type TableName = crate::schema::QualifiedName;
+pub use schema_builds::{GeneratedMigrationCheck, GeneratedSql, GenerationTarget};
 pub use scratch_server::{ScratchDatabase, ScratchServer, ScratchServerSource};
 
 use crate::catalog::MigrationCatalog;
 use crate::error::Error;
 use crate::executor::MigrationExecutor;
-use crate::migration::{Direction, Migration, MigrationId};
+use crate::migration::{Direction, ExecutionMode, Migration, MigrationId, Phase};
 use crate::migration_code::{FaultInjector, FaultPoint};
 use crate::plan::{AppliedMigrationSet, ReachabilityReport, ReleaseMatch, Route};
 use crate::release::ReleaseName;
 use crate::runner::Runner;
+use crate::schema::DatabaseSchema;
 use crate::squash::ExecutableSquash;
 use crate::state::StateTables;
 
@@ -105,6 +112,9 @@ pub struct CheckResult {
 #[derive(Clone, Debug, Default)]
 pub struct VerificationReport {
     checks: Vec<CheckResult>,
+    /// The schema of each release built from scratch (by name), and for a
+    /// squash the schema of what it replaces (`squash`).
+    built_schemas: BTreeMap<String, DatabaseSchema>,
 }
 
 impl VerificationReport {
@@ -132,6 +142,13 @@ impl VerificationReport {
         } else {
             self.fail(name, problems.join("; "));
         }
+    }
+
+    /// The schema `release` had when built from scratch, if it was built;
+    /// after [`Verifier::verify_squash`], `squash` names the schema of the
+    /// migrations the squash replaces.
+    pub fn built_schema(&self, release: &str) -> Option<&DatabaseSchema> {
+        self.built_schemas.get(release)
     }
 
     /// Every check in the order it ran.
@@ -176,10 +193,10 @@ impl fmt::Display for VerificationReport {
 /// A database built to exactly one release, copied for every check.
 struct ReleaseTemplate {
     database: ScratchDatabase,
-    schema: SchemaSnapshot,
+    schema: DatabaseSchema,
     /// Schema right before each migration of the release ran, for
     /// reversibility; empty unless [`TemplateExtras`] asked for it.
-    schema_before_each_migration: Vec<(MigrationId, SchemaSnapshot)>,
+    schema_before_each_migration: Vec<(MigrationId, DatabaseSchema)>,
 }
 
 type ReleaseTemplates = BTreeMap<ReleaseName, ReleaseTemplate>;
@@ -203,7 +220,7 @@ impl TemplateExtras {
 
 /// Schema and data of one database at one moment.
 struct DatabaseSnapshot {
-    schema: SchemaSnapshot,
+    schema: DatabaseSchema,
     data: DataSnapshot,
 }
 
@@ -333,6 +350,13 @@ impl Verifier {
         }
     }
 
+    /// What the names of this verifier's scratch databases start with
+    /// (`migration_verify_<UUIDv7>`): every check drops the databases it
+    /// creates, [`Verifier::shutdown`] the rest.
+    pub fn scratch_database_prefix(&self) -> &str {
+        self.server.name_prefix()
+    }
+
     /// Drop all scratch databases and stop an embedded server.
     pub async fn shutdown(self) -> Result<(), Error> {
         self.server.shutdown().await
@@ -350,6 +374,10 @@ impl Verifier {
             crash_checks: self.options.crash_checks,
         };
         let templates = run.build_templates(self.catalog.tree().parents_first(), extras).await?;
+        run.check_expected_schemas(&templates);
+        for (release, template) in &templates {
+            run.report.built_schemas.insert(release.to_string(), template.schema.clone());
+        }
         if self.options.reversibility_checks {
             for (release, template) in &templates {
                 run.check_reversibility(*release, template).await?;
@@ -381,10 +409,10 @@ impl Verifier {
 
     async fn snapshot(&self, database: &ScratchDatabase) -> Result<DatabaseSnapshot, Error> {
         let mut connection = self.connect(database).await?;
-        let schema = SchemaSnapshot::capture(&mut connection).await?;
+        let schema = DatabaseSchema::capture(&mut connection).await?;
         let data = DataSnapshot::capture(
             &mut connection,
-            &schema.tables(),
+            &schema.data_tables(),
             self.hooks.columns_excluded_from_data_comparison(),
         )
         .await?;
@@ -392,9 +420,9 @@ impl Verifier {
         Ok(DatabaseSnapshot { schema, data })
     }
 
-    async fn schema_of(&self, database: &ScratchDatabase) -> Result<SchemaSnapshot, Error> {
+    async fn schema_of(&self, database: &ScratchDatabase) -> Result<DatabaseSchema, Error> {
         let mut connection = self.connect(database).await?;
-        let schema = SchemaSnapshot::capture(&mut connection).await?;
+        let schema = DatabaseSchema::capture(&mut connection).await?;
         connection.close().await?;
         Ok(schema)
     }
@@ -424,7 +452,7 @@ impl Verifier {
                 let original = self.server.create_empty("squash: original migrations").await?;
                 let squashed = self.server.create_empty("squash: draft migrations").await?;
                 let mut connection = self.connect(&squashed).await?;
-                let schema = SchemaSnapshot::capture(&mut connection).await?;
+                let schema = DatabaseSchema::capture(&mut connection).await?;
                 connection.close().await?;
                 (original, squashed, schema, "an empty database".to_owned())
             }
@@ -437,6 +465,7 @@ impl Verifier {
 
         if original_ok && squashed_ok {
             let expected = self.snapshot(&original).await?;
+            run.report.built_schemas.insert("squash".to_owned(), expected.schema.clone());
             let actual = self.snapshot(&squashed).await?;
             run.report.expect_none(
                 "squash draft gives the same schema and data as the development migrations",
@@ -455,7 +484,7 @@ impl Verifier {
                     }
                 }
                 if problems.is_empty() {
-                    let comparison = SchemaSnapshot::capture(&mut connection).await?.compare(&base_schema);
+                    let comparison = DatabaseSchema::capture(&mut connection).await?.compare(&base_schema);
                     if !comparison.is_identical() {
                         problems.push(format!(
                             "schema after reverting the draft differs from {base_name}: {}",
@@ -533,6 +562,58 @@ impl VerificationRun<'_> {
             }
         }
         self.report.expect_none(name, found);
+    }
+
+    /// Each release's expected schema file must describe what the release
+    /// builds, and its `schema.sql` must render that file.
+    fn check_expected_schemas(&mut self, templates: &ReleaseTemplates) {
+        for release in self.verifier.catalog.tree().releases() {
+            let Some(expected) = release.expected_schema else { continue };
+            let Some(template) = templates.get(&release.name) else { continue };
+            let name = format!("{}: the expected schema file matches a fresh build", release.name);
+            let expected = match expected.read() {
+                Ok(schema) => schema,
+                Err(error) => {
+                    self.report.fail(name, format!("the file cannot be read: {error}"));
+                    continue;
+                }
+            };
+            let built = if expected.scope.is_empty() {
+                template.schema.clone()
+            } else {
+                template.schema.restricted_to(&expected.scope)
+            };
+            let comparison = expected.compare(&built);
+            if comparison.is_identical() {
+                self.report.pass(name);
+            } else if expected.server_major_version != built.server_major_version {
+                self.report.warn(
+                    name,
+                    format!(
+                        "it was written on PostgreSQL {} and this scratch server runs {}, which can print \
+                         definitions differently: {}",
+                        expected.server_major_version,
+                        built.server_major_version,
+                        comparison.summary(5)
+                    ),
+                );
+            } else {
+                self.report.fail(
+                    name,
+                    format!("the file (first) is not what {} builds (second): {}", release.name, comparison.summary(5)),
+                );
+            }
+            let Some(sql) = release.expected_schema.and_then(|expected| expected.sql) else { continue };
+            let name = format!("{}: schema.sql renders the expected schema file", release.name);
+            match expected.to_text(crate::schema::SchemaFormat::Sql) {
+                Ok(rendered) if rendered == sqlx_schema_layout::normalized_sql(sql) => self.report.pass(name),
+                Ok(_) => self.report.fail(
+                    name,
+                    format!("it differs; write it again with `schema show --release {} --format sql`", release.name),
+                ),
+                Err(error) => self.report.fail(name, error.to_string()),
+            }
+        }
     }
 
     fn check_reachability(&mut self, reachability: &ReachabilityReport) {
@@ -655,14 +736,13 @@ impl VerificationRun<'_> {
             let release_migrations = &tree.release(release).migrations;
             for (position, migration) in self.verifier.migrations_of(release_migrations).into_iter().enumerate() {
                 if extras.schema_before_each_migration {
-                    schema_before_each_migration.push((migration.id, SchemaSnapshot::capture(&mut connection).await?));
+                    schema_before_each_migration.push((migration.id, DatabaseSchema::capture(&mut connection).await?));
                 }
-                let mode = migration.mode(Direction::Up);
-                if extras.crash_checks && (mode.is_resumable() || mode.is_abortable()) {
+                if extras.crash_checks && !crash_checks_of(&migration, Direction::Up).is_empty() {
                     // Copying needs the database free of connections.
                     connection.close().await?;
                     let start = self.verifier.server.copy(&database, format!("crash {} start", migration.id)).await?;
-                    self.check_crashes(&migration, start).await?;
+                    self.check_crashes(&migration, Direction::Up, start).await?;
                     connection = self.verifier.connect(&database).await?;
                 }
                 if !self.apply_migration_checked(&mut connection, &migration, &context).await? {
@@ -675,12 +755,23 @@ impl VerificationRun<'_> {
                     built = false;
                     break;
                 }
+                if extras.crash_checks
+                    && migration.is_reversible()
+                    && !crash_checks_of(&migration, Direction::Down).is_empty()
+                {
+                    // The revert of the migration just applied.
+                    connection.close().await?;
+                    let name = format!("crash {} down start", migration.id);
+                    let start = self.verifier.server.copy(&database, name).await?;
+                    self.check_crashes(&migration, Direction::Down, start).await?;
+                    connection = self.verifier.connect(&database).await?;
+                }
             }
             if built && let Err(error) = self.verifier.hooks.seed(&mut connection, release).await {
                 self.report.fail(format!("seed {release}"), error.to_string());
                 built = false;
             }
-            let schema = SchemaSnapshot::capture(&mut connection).await?;
+            let schema = DatabaseSchema::capture(&mut connection).await?;
             connection.close().await?;
 
             if built {
@@ -712,7 +803,7 @@ impl VerificationRun<'_> {
                 self.report.fail(name, error.to_string());
                 break;
             }
-            let comparison = SchemaSnapshot::capture(&mut connection).await?.compare(schema_before);
+            let comparison = DatabaseSchema::capture(&mut connection).await?.compare(schema_before);
             if comparison.is_identical() {
                 self.report.pass(name);
             } else {
@@ -809,23 +900,29 @@ impl VerificationRun<'_> {
     /// among `migrations` did not run.
     fn skip_crash_checks(&mut self, migrations: &[MigrationId], reason: &str) {
         for migration in self.verifier.migrations_of(migrations) {
-            let mode = migration.mode(Direction::Up);
-            if mode.is_resumable() || mode.is_abortable() {
+            if !crash_checks_of(&migration, Direction::Up).is_empty()
+                || (migration.is_reversible() && !crash_checks_of(&migration, Direction::Down).is_empty())
+            {
                 self.report.warn(format!("crash {}", migration.id), format!("skipped because {reason}"));
             }
         }
     }
 
-    /// Crash `migration` at each fault point and recover, on copies of
-    /// `start` (the database right before it), which is dropped afterwards.
-    async fn check_crashes(&mut self, migration: &Migration, start: ScratchDatabase) -> Result<(), Error> {
-        let mode = migration.mode(Direction::Up);
-        let context = format!("crash {}", migration.id);
+    /// Crash `migration`'s `direction` at each fault point and recover, on
+    /// copies of `start` (the database right before it), which is dropped
+    /// afterwards.
+    async fn check_crashes(
+        &mut self,
+        migration: &Migration,
+        direction: Direction,
+        start: ScratchDatabase,
+    ) -> Result<(), Error> {
+        let context = crash_name(migration, direction);
         let state_before = self.verifier.snapshot(&start).await?;
 
         let uninterrupted = self.verifier.server.copy(&start, format!("{context} reference")).await?;
         let mut connection = self.verifier.connect(&uninterrupted).await?;
-        let reference_result = MigrationExecutor::new(*migration, None).run(&mut connection, Direction::Up).await;
+        let reference_result = MigrationExecutor::new(*migration, None).run(&mut connection, direction).await;
         connection.close().await?;
         let reference = self.verifier.snapshot(&uninterrupted).await?;
         self.verifier.server.drop_database(&uninterrupted).await?;
@@ -834,14 +931,10 @@ impl VerificationRun<'_> {
             return self.verifier.server.drop_database(&start).await;
         }
 
-        let scenario = CrashScenario { migration: *migration, start, uninterrupted: reference, before: state_before };
-        for point in [FaultPoint::AfterPrePhase, FaultPoint::AfterBatch(1), FaultPoint::AfterCodePhase] {
-            if mode.is_resumable() {
-                self.crash_then(&scenario, CrashCheck { point, recovery: CrashRecovery::Resume }).await?;
-            }
-            if mode.is_abortable() {
-                self.crash_then(&scenario, CrashCheck { point, recovery: CrashRecovery::Abort }).await?;
-            }
+        let scenario =
+            CrashScenario { migration: *migration, direction, start, uninterrupted: reference, before: state_before };
+        for check in crash_checks_of(migration, direction) {
+            self.crash_then(&scenario, check).await?;
         }
         self.verifier.server.drop_database(&scenario.start).await
     }
@@ -849,15 +942,20 @@ impl VerificationRun<'_> {
     /// Crash the scenario's migration on a copy of its start database as
     /// `check` says, recover, and compare with what recovery must give.
     async fn crash_then(&mut self, scenario: &CrashScenario, check: CrashCheck) -> Result<(), Error> {
-        let migration = &scenario.migration;
+        let (migration, direction) = (&scenario.migration, scenario.direction);
         let CrashCheck { point, recovery } = check;
         let expected = scenario.expected_after(recovery);
-        let name = format!("crash {} at {point:?}, then {recovery}", migration.id);
+        let name = format!("{} at {point:?}, then {recovery}", crash_name(migration, direction));
         let database = self.verifier.server.copy(&scenario.start, &name).await?;
-        let injector = Arc::new(FaultInjector::fail_at(migration.id, Direction::Up, point));
+        let injector = Arc::new(match point {
+            FaultPoint::InterruptedPreFile(_) | FaultPoint::InterruptedPostFile(_) => {
+                let session = self.verifier.server.connect_options(&database);
+                FaultInjector::interrupt_at(migration.id, direction, point, session)
+            }
+            _ => FaultInjector::fail_at(migration.id, direction, point),
+        });
         let mut connection = self.verifier.connect(&database).await?;
-        let crashed =
-            MigrationExecutor::new(*migration, Some(injector.clone())).run(&mut connection, Direction::Up).await;
+        let crashed = MigrationExecutor::new(*migration, Some(injector.clone())).run(&mut connection, direction).await;
 
         let outcome = match crashed {
             Ok(()) if !injector.has_triggered() => None,
@@ -865,8 +963,8 @@ impl VerificationRun<'_> {
             Err(_) => {
                 let executor = MigrationExecutor::new(*migration, None);
                 let recovered = match recovery {
-                    CrashRecovery::Resume => executor.run(&mut connection, Direction::Up).await,
-                    CrashRecovery::Abort => executor.abort(&mut connection, Direction::Up).await,
+                    CrashRecovery::Resume => executor.run(&mut connection, direction).await,
+                    CrashRecovery::Abort => executor.abort(&mut connection, direction).await,
                 };
                 Some(recovered.map_err(|error| error.to_string()))
             }
@@ -885,10 +983,104 @@ impl VerificationRun<'_> {
     }
 }
 
+/// The name of `migration`'s crash checks in `direction`.
+fn crash_name(migration: &Migration, direction: Direction) -> String {
+    match direction {
+        Direction::Up => format!("crash {}", migration.id),
+        Direction::Down => format!("crash {} down", migration.id),
+    }
+}
+
+/// Where `migration`'s `direction` can stop half-done, and how each stop
+/// can be recovered: between its numbered SQL files (always resumable,
+/// abortable before post files when the mode is), around and partway
+/// through a statement that runs outside a transaction, and, phased, around
+/// its code. Empty when it always runs to the end in one transaction.
+fn crash_checks_of(migration: &Migration, direction: Direction) -> Vec<CrashCheck> {
+    let mode = migration.mode(direction);
+    let files = migration.direction_files(direction);
+    let count = |count: usize| u32::try_from(count).unwrap_or(u32::MAX);
+    let mut stops: Vec<(FaultPoint, Phase)> = Vec::new();
+    let outside = |file: &crate::migration::SqlFile| crate::sql_text::outside_transaction(file.sql).ok().flatten();
+    // A statement run outside a transaction can stop after the run recorded
+    // that it starts it, partway (`VACUUM` never waits to be interrupted)
+    // and before it is recorded: the direction is then where it was before
+    // the file.
+    let around = |stops: &mut Vec<(FaultPoint, Phase)>,
+                  statement: crate::sql_text::OutsideTransaction,
+                  points: [FaultPoint; 3],
+                  before| {
+        let [started, interrupted, unrecorded] = points;
+        stops.push((started, before));
+        if !matches!(statement, crate::sql_text::OutsideTransaction::Vacuum) {
+            stops.push((interrupted, before));
+        }
+        stops.push((unrecorded, before));
+    };
+    for (index, file) in files.pre.iter().enumerate() {
+        if let Some(statement) = outside(file) {
+            let number = count(index + 1);
+            let points = [
+                FaultPoint::StartedPreFile(number),
+                FaultPoint::InterruptedPreFile(number),
+                FaultPoint::UnrecordedPreFile(number),
+            ];
+            around(&mut stops, statement, points, Phase::PreFile(count(index)));
+        }
+    }
+    let mut post_statements = Vec::new();
+    for (index, file) in files.post.iter().enumerate() {
+        if let Some(statement) = outside(file) {
+            let number = count(index + 1);
+            let before = if index == 0 { Phase::CodeDone } else { Phase::PostFile(count(index)) };
+            let points = [
+                FaultPoint::StartedPostFile(number),
+                FaultPoint::InterruptedPostFile(number),
+                FaultPoint::UnrecordedPostFile(number),
+            ];
+            let first = stops.len();
+            around(&mut stops, statement, points, before);
+            post_statements.extend(stops[first..].iter().map(|(point, _)| *point));
+        }
+    }
+    for done in 1..files.pre.len() {
+        stops.push((FaultPoint::AfterPreFile(count(done)), Phase::PreFile(count(done))));
+    }
+    if mode == ExecutionMode::SingleTransaction && files.pre.last().and_then(outside).is_some() {
+        // The last pre file commits before the code's transaction starts.
+        let done = count(files.pre.len());
+        stops.push((FaultPoint::AfterPreFile(done), Phase::PreFile(done)));
+    }
+    if mode == ExecutionMode::SingleTransaction && files.post.first().and_then(outside).is_some() {
+        // The code's transaction ends before the first post file.
+        stops.push((FaultPoint::AfterCodePhase, Phase::CodeDone));
+    }
+    if mode != ExecutionMode::SingleTransaction {
+        stops.push((FaultPoint::AfterPrePhase, Phase::PreDone));
+        stops.push((FaultPoint::AfterBatch(1), Phase::PreDone));
+        stops.push((FaultPoint::AfterCodePhase, Phase::PreDone));
+    }
+    for done in 1..files.post.len() {
+        stops.push((FaultPoint::AfterPostFile(count(done)), Phase::PostFile(count(done))));
+    }
+    let mut checks = Vec::new();
+    for (point, phase) in stops {
+        if phase.can_resume(mode, migration.has_code()) {
+            checks.push(CrashCheck { point, recovery: CrashRecovery::Resume });
+        }
+        // Once a post file's statement started, the abort refuses.
+        if phase.can_abort(mode) && !post_statements.contains(&point) {
+            checks.push(CrashCheck { point, recovery: CrashRecovery::Abort });
+        }
+    }
+    checks
+}
+
 /// One phased migration, ready for crash checks: the database just before
 /// it, and the two results a recovery must reproduce.
 struct CrashScenario {
     migration: Migration,
+    direction: Direction,
     /// The database before the migration; every check crashes a copy of it.
     start: ScratchDatabase,
     /// The migration run without a crash: what resume must give.

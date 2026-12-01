@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use sqlx::{AssertSqlSafe, PgConnection};
 
-use crate::verify::schema::TableName;
+use crate::verify::TableName;
 
 /// One table whose rows differ between two databases.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -6,7 +6,7 @@ members = ["crates/*", "examples/*"]
 edition = "2024"
 # The oldest Rust that builds and tests every feature (sqlx 0.9 needs 1.94).
 rust-version = "1.94"
-version = "0.2.0"
+version = "0.3.0"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/tlan/sqlx-schema"
 keywords = ["postgresql", "migrations", "sqlx", "schema", "database"]
@@ -20,9 +20,9 @@ missing_debug_implementations = "warn"
 
 [workspace.dependencies]
 # Crates of this workspace.
-sqlx-schema = { path = "crates/sqlx-schema", version = "0.2.0" }
-sqlx-schema-macros = { path = "crates/sqlx-schema-macros", version = "0.2.0" }
-sqlx-schema-layout = { path = "crates/sqlx-schema-layout", version = "0.2.0" }
+sqlx-schema = { path = "crates/sqlx-schema", version = "0.3.0" }
+sqlx-schema-macros = { path = "crates/sqlx-schema-macros", version = "0.3.0" }
+sqlx-schema-layout = { path = "crates/sqlx-schema-layout", version = "0.3.0" }
 
 # External crates.
 async-trait = "0.1.92"
@@ -30,6 +30,8 @@ clap = { version = "4", features = ["derive", "env"] }
 postgresql_embedded = { version = "0.22", default-features = false, features = ["theseus", "tokio", "tls-rustls-ring"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# YAML schema files (the maintained fork of serde_yaml).
+serde_norway = "0.9"
 sha2 = "0.11"
 # Static analysis of migration SQL with PostgreSQL's own parser (libpg_query, no server needed).
 pg_query = "18.1"

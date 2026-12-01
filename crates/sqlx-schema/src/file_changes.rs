@@ -25,6 +25,7 @@ pub(crate) struct FileChanges {
 enum Change {
     Renamed { from: PathBuf, to: PathBuf },
     Replaced { path: PathBuf, old_text: String },
+    Created { path: PathBuf },
 }
 
 impl FileChanges {
@@ -65,6 +66,18 @@ impl FileChanges {
         Ok(())
     }
 
+    /// Write a new file `path` (refusing to overwrite one); undone by
+    /// deleting it.
+    pub(crate) fn create_file(&mut self, path: &Path, text: &str) -> Result<(), Error> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).at(parent)?;
+        }
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(path).at(path)?;
+        self.done.push(Change::Created { path: path.to_owned() });
+        io::Write::write_all(&mut file, text.as_bytes()).at(path)?;
+        Ok(())
+    }
+
     /// Undo every change, newest first. Returns what could not be undone.
     pub(crate) fn roll_back(self) -> Result<(), Problems> {
         let mut failures = Problems::new();
@@ -72,6 +85,7 @@ impl FileChanges {
             let result = match &change {
                 Change::Renamed { from, to } => fs::rename(to, from),
                 Change::Replaced { path, old_text } => fs::write(path, old_text),
+                Change::Created { path } => fs::remove_file(path),
             };
             if let Err(error) = result {
                 failures.push(match change {
@@ -79,6 +93,7 @@ impl FileChanges {
                         format!("move {} back to {}: {error}", to.display(), from.display())
                     }
                     Change::Replaced { path, .. } => format!("restore {}: {error}", path.display()),
+                    Change::Created { path } => format!("delete {}: {error}", path.display()),
                 });
             }
         }

@@ -14,9 +14,10 @@ use crate::migration::{Direction, MigrationId, Phase};
 use crate::migration_code::FaultInjector;
 use crate::plan::{AppliedMigrationSet, DowngradePlan, MigrationPlan, PlanError, ReleaseMatch, UpgradePlan};
 use crate::release::{ReleaseKind, ReleaseName};
+use crate::schema::{DatabaseSchema, SchemaComparison};
+use crate::schema_check::{SchemaCheck, SchemaCheckMoment, SchemaVerification};
 use crate::server_version::check_server_version;
 use crate::state::{DirectionState, MigrationEvent, MigrationStateRecord, StateTables};
-use crate::verify::{SchemaComparison, SchemaSnapshot};
 
 /// How the runner connects and behaves. Build it with
 /// `RunnerOptions { field: value, ..Default::default() }` (or the
@@ -41,6 +42,13 @@ pub struct RunnerOptions {
     /// release (the main head). Set it only to build an older release on
     /// purpose, e.g. `"R1p3"`; an unknown name fails [`RunnerBuilder::build`].
     pub target_release: Option<String>,
+    /// Compare the database's schema with its release's expected schema
+    /// before an upgrade (and when [`Runner::ensure_ready`] finds it ready),
+    /// catching changes made outside the migrations. Default: not checked.
+    pub schema_check_before_upgrade: SchemaCheck,
+    /// Compare the schema with the target release's expected schema after
+    /// an upgrade. Default: not checked.
+    pub schema_check_after_upgrade: SchemaCheck,
 }
 
 impl Default for RunnerOptions {
@@ -50,6 +58,8 @@ impl Default for RunnerOptions {
             fault_injector: None,
             lock_timeout: Some(std::time::Duration::from_secs(60)),
             target_release: None,
+            schema_check_before_upgrade: SchemaCheck::NotChecked,
+            schema_check_after_upgrade: SchemaCheck::NotChecked,
         }
     }
 }
@@ -81,9 +91,12 @@ pub struct HalfDoneMigration {
     pub phase: Phase,
     /// The last checkpoint the code saved, if any.
     pub checkpoint: Option<serde_json::Value>,
-    /// `resume` is possible: the direction is resumable and no abort started.
+    /// `resume` is possible: no abort started, and it stopped between SQL
+    /// files and no code is half-done, or the direction is resumable.
     pub can_resume: bool,
-    /// `abort` is possible: the direction is abortable.
+    /// `abort` is possible: the direction is abortable and no post file
+    /// committed (see [`Phase::can_abort`]) and the run did not start the
+    /// statement of a post file that runs outside a transaction.
     pub can_abort: bool,
 }
 
@@ -252,6 +265,14 @@ pub enum Warning {
     /// The state tables could not be trusted for changes (see
     /// [`DatabaseStatus::untrusted_state_tables`]).
     UntrustedStateTable(String),
+    /// The schema differs from the release's expected schema
+    /// ([`SchemaCheck::Warn`]), or a check asked for could not run.
+    Schema {
+        /// When it was checked.
+        moment: SchemaCheckMoment,
+        /// The comparison, or why there was none.
+        verification: Box<SchemaVerification>,
+    },
 }
 
 impl fmt::Display for Warning {
@@ -264,6 +285,7 @@ impl fmt::Display for Warning {
             ),
             Warning::RunLockHeld => formatter.write_str("another session holds the run lock"),
             Warning::UntrustedStateTable(problem) => write!(formatter, "state table {problem}"),
+            Warning::Schema { moment, verification } => write!(formatter, "{moment}: {verification}"),
         }
     }
 }
@@ -459,6 +481,20 @@ impl RunnerBuilder {
     /// How long a statement may wait for a lock (`None` waits indefinitely).
     pub fn lock_timeout(mut self, timeout: Option<std::time::Duration>) -> Self {
         self.options.lock_timeout = timeout;
+        self
+    }
+
+    /// What happens when the schema differs from the release's expected
+    /// schema before an upgrade (see [`RunnerOptions::schema_check_before_upgrade`]).
+    pub fn schema_check_before_upgrade(mut self, check: SchemaCheck) -> Self {
+        self.options.schema_check_before_upgrade = check;
+        self
+    }
+
+    /// What happens when the schema differs from the target's expected
+    /// schema after an upgrade (see [`RunnerOptions::schema_check_after_upgrade`]).
+    pub fn schema_check_after_upgrade(mut self, check: SchemaCheck) -> Self {
+        self.options.schema_check_after_upgrade = check;
         self
     }
 
@@ -745,7 +781,14 @@ impl Runner {
             }
         }
 
-        let half_done = self.find_half_done(&records)?;
+        let mut half_done = self.find_half_done(&records)?;
+        if let Some(half) = &mut half_done
+            && half.can_abort
+            && half.phase != Phase::Aborting
+            && self.executor(half.migration).started_post_statement(connection, half.direction).await?
+        {
+            half.can_abort = false;
+        }
         let changed_migrations = records
             .iter()
             .filter(|record| record.is_applied() || record.phase.is_partial())
@@ -820,8 +863,8 @@ impl Runner {
             direction: record.direction,
             phase: record.phase,
             checkpoint: record.checkpoint.clone(),
-            can_resume: record.phase != Phase::Aborting && mode.is_resumable(),
-            can_abort: mode.is_abortable(),
+            can_resume: record.phase.can_resume(mode, migration.has_code()),
+            can_abort: record.phase == Phase::Aborting || record.phase.can_abort(mode),
         }))
     }
 
@@ -882,6 +925,20 @@ impl Runner {
                             warnings.push(Warning::RunLockHeld);
                         }
                         warnings.extend(state_table_warnings);
+                        let policy = self.options.schema_check_before_upgrade;
+                        if policy != SchemaCheck::NotChecked {
+                            let mut connection = PgConnection::connect_with(&self.target).await?;
+                            let verification =
+                                crate::schema_check::verify_schema_on(&self.catalog, &mut connection, &status.release)
+                                    .await;
+                            let _ = connection.close().await;
+                            warnings.extend(self.apply_schema_check(
+                                policy,
+                                SchemaCheckMoment::Now,
+                                verification?,
+                                &[],
+                            )?);
+                        }
                         Ok(RunOutcome::new(Operation::Check, warnings))
                     }
                     // Changed released migrations: no run can make the
@@ -980,12 +1037,84 @@ impl Runner {
     async fn upgrade_to_release(&self, target: ReleaseName) -> Result<RunOutcome, Error> {
         self.in_maintenance_session(async |session| {
             let status = self.read_status(&mut session.target).await?;
-            let warnings = status.ready_for_changes()?;
+            let mut warnings = status.ready_for_changes()?;
             let plan = UpgradePlan::compute(&self.catalog, &status.applied, target)?;
+            if self.options.schema_check_before_upgrade != SchemaCheck::NotChecked {
+                let verification =
+                    crate::schema_check::verify_schema_on(&self.catalog, &mut session.target, &status.release).await?;
+                warnings.extend(self.apply_schema_check(
+                    self.options.schema_check_before_upgrade,
+                    SchemaCheckMoment::BeforeUpgrade,
+                    verification,
+                    &[],
+                )?);
+            }
             self.record_recognised_squashes(&mut session.target, &status).await?;
-            self.run_all(session, plan.migrations_to_apply, RunOutcome::new(Operation::Upgrade, warnings)).await
+            let mut outcome =
+                self.run_all(session, plan.migrations_to_apply, RunOutcome::new(Operation::Upgrade, warnings)).await?;
+            if self.options.schema_check_after_upgrade != SchemaCheck::NotChecked {
+                let verification =
+                    crate::schema_check::verify_against_release(&self.catalog, &mut session.target, target).await?;
+                let warnings = self.apply_schema_check(
+                    self.options.schema_check_after_upgrade,
+                    SchemaCheckMoment::AfterUpgrade,
+                    verification,
+                    &outcome.migrations,
+                )?;
+                outcome.warnings.extend(warnings);
+            }
+            Ok(outcome)
         })
         .await
+    }
+
+    /// What `policy` makes of `verification`: an error, warnings or nothing.
+    fn apply_schema_check(
+        &self,
+        policy: SchemaCheck,
+        moment: SchemaCheckMoment,
+        verification: SchemaVerification,
+        applied: &[MigrationId],
+    ) -> Result<Vec<Warning>, Error> {
+        let differs = verification.has_differences();
+        let ran = verification.not_checked.is_none();
+        match policy {
+            SchemaCheck::NotChecked => Ok(Vec::new()),
+            SchemaCheck::Refuse if differs => {
+                Err(Error::SchemaDrift { moment, verification: Box::new(verification), applied: applied.to_vec() })
+            }
+            _ if differs || !ran || verification.version_note.is_some() => {
+                Ok(vec![Warning::Schema { moment, verification: Box::new(verification) }])
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    /// Compare the database's schema with the expected schema of the
+    /// release it is at (written when the release was cut, embedded in the
+    /// build), without changing anything. Says why nothing was compared
+    /// when the database is not exactly at a release, or the release has no
+    /// expected schema.
+    ///
+    /// ```no_run
+    /// # use sqlx_schema::{Error, Runner};
+    /// # async fn example(runner: Runner) -> Result<(), Error> {
+    /// let verification = runner.verify_schema().await?;
+    /// if verification.has_differences() {
+    ///     eprintln!("{verification}");
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn verify_schema(&self) -> Result<SchemaVerification, Error> {
+        let status = self.status().await?;
+        if let Some(half_done) = &status.half_done {
+            return Ok(SchemaVerification::not_checked(None, format!("{half_done} is half-done")));
+        }
+        let mut connection = PgConnection::connect_with(&self.target).await?;
+        let result = crate::schema_check::verify_schema_on(&self.catalog, &mut connection, &status.release).await;
+        let _ = connection.close().await;
+        result
     }
 
     /// The plan to revert the database down to the release named `release`,
@@ -1069,7 +1198,7 @@ impl Runner {
     pub(crate) async fn write_stamp(
         &self,
         release: ReleaseName,
-        expected: &SchemaSnapshot,
+        expected: &DatabaseSchema,
     ) -> Result<SchemaComparison, Error> {
         self.in_maintenance_session(async |session| self.write_stamp_in_session(session, release, expected).await).await
     }
@@ -1078,13 +1207,13 @@ impl Runner {
         &self,
         session: &mut MaintenanceSession,
         release: ReleaseName,
-        expected: &SchemaSnapshot,
+        expected: &DatabaseSchema,
     ) -> Result<SchemaComparison, Error> {
         let status = self.read_status(&mut session.target).await?;
         if let Some(half_done) = status.half_done {
             return Err(Error::HalfDone(half_done));
         }
-        let comparison = expected.compare(&SchemaSnapshot::capture(&mut session.target).await?);
+        let comparison = expected.compare(&DatabaseSchema::capture(&mut session.target).await?);
         if !comparison.is_identical() {
             return Err(Error::SchemaDiffers { release, comparison: Box::new(comparison) });
         }

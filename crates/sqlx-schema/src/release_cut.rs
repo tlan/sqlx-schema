@@ -5,18 +5,45 @@
 //! same id, records R4 (with the checksum of each migration) in the settings
 //! file and moves development onto it. Nothing is renamed, so a database
 //! that ran the development migrations (a lab, say) is at R4 afterwards.
-//! Before the first release, the cut release is the root.
+//! Before the first release, the cut release is the root. The schema the
+//! verification built for the development migrations is written to the
+//! release's folder as its expected schema (`schema.json` or `schema.yaml`,
+//! and `schema.sql` when the settings file asks for it).
 
 use std::fs;
 use std::path::PathBuf;
 
 use sqlx_schema_layout::{
-    ChecksumEntry, MigrationsLayout, NewRelease, RecordKind, ReplacedMigrations, Settings, SettingsEditor, SquashRecord,
+    ChecksumEntry, MigrationsLayout, NewRelease, RecordKind, ReplacedMigrations, SchemaFileFormat, SchemaSettings,
+    Settings, SettingsEditor, SquashRecord,
 };
 
 use crate::catalog::MigrationCatalog;
 use crate::error::{Error, FileContext};
 use crate::file_changes::FileChanges;
+use crate::schema::{DatabaseSchema, SchemaFormat};
+
+/// The expected schema files of `release` for `built` (the schema a fresh
+/// build of the release has), as the settings file's `[schema]` asks:
+/// limited to its schemas, as JSON or YAML, and as SQL for review.
+pub(crate) fn expected_schema_files(
+    layout: &MigrationsLayout,
+    release: &str,
+    settings: &SchemaSettings,
+    built: &DatabaseSchema,
+) -> Result<Vec<(PathBuf, String)>, Error> {
+    let schema = if settings.schemas.is_empty() { built.clone() } else { built.restricted_to(&settings.schemas) };
+    let format = match settings.format {
+        SchemaFileFormat::Json => SchemaFormat::Json,
+        SchemaFileFormat::Yaml => SchemaFormat::Yaml,
+    };
+    let text = |format| schema.to_text(format).map_err(|error| Error::refused(error.to_string()));
+    let mut files = vec![(layout.expected_schema_path(release, settings.format), text(format)?)];
+    if settings.sql {
+        files.push((layout.schema_sql_path(release), text(SchemaFormat::Sql)?));
+    }
+    Ok(files)
+}
 
 /// A release cut, planned and checked before anything changes.
 #[derive(Debug)]
@@ -26,6 +53,7 @@ pub struct ReleaseCut {
     parent: Option<String>,
     migrations: Vec<String>,
     new_settings_text: String,
+    schema_settings: SchemaSettings,
 }
 
 /// What [`ReleaseCut::apply`] did.
@@ -38,6 +66,8 @@ pub struct CutRelease {
     pub parent: Option<String>,
     /// Its migrations, moved from the development folder, in run order.
     pub migrations: Vec<String>,
+    /// The expected schema files written (relative to the crate).
+    pub schema_files: Vec<String>,
 }
 
 impl ReleaseCut {
@@ -90,6 +120,7 @@ impl ReleaseCut {
             parent: new_release.release.parent,
             migrations: development.migrations.iter().map(ToString::to_string).collect(),
             new_settings_text,
+            schema_settings: settings.schema.clone(),
         };
         for (from, to) in cut.moves() {
             if to.exists() {
@@ -117,18 +148,25 @@ impl ReleaseCut {
         self.migrations.iter().map(|id| (self.layout.development_path().join(id), release_folder.join(id))).collect()
     }
 
-    /// Move the migrations into the release's folder and write the settings
-    /// file, all or nothing: on a failure halfway everything is undone.
-    pub fn apply(self) -> Result<CutRelease, Error> {
+    /// Move the migrations into the release's folder, write its expected
+    /// schema (`built`: the schema the verification built for the
+    /// development migrations, [`VerificationReport::built_schema`](crate::verify::VerificationReport::built_schema))
+    /// and the settings file, all or nothing: on a failure halfway everything
+    /// is undone.
+    pub fn apply(self, built: &DatabaseSchema) -> Result<CutRelease, Error> {
         let settings_path = self.layout.settings_path();
         let temporary = settings_path.with_extension("toml.new");
         let release_folder = self.layout.release_path(&self.release_name);
         let moves = self.moves();
+        let schema_files = expected_schema_files(&self.layout, &self.release_name, &self.schema_settings, built)?;
         FileChanges::apply_all_or_nothing(
             &format!("cutting release {}", self.release_name),
             |changes| {
                 for (from, to) in &moves {
                     changes.rename(from, to)?;
+                }
+                for (path, text) in &schema_files {
+                    changes.create_file(path, text)?;
                 }
                 changes.replace_file(&settings_path, &self.new_settings_text, &temporary)
             },
@@ -137,7 +175,13 @@ impl ReleaseCut {
                 let _ = fs::remove_dir(&release_folder);
             },
         )?;
-        Ok(CutRelease { release_name: self.release_name, parent: self.parent, migrations: self.migrations })
+        let schema_files = schema_files.iter().map(|(path, _)| self.layout.relative(path)).collect();
+        Ok(CutRelease {
+            release_name: self.release_name,
+            parent: self.parent,
+            migrations: self.migrations,
+            schema_files,
+        })
     }
 }
 
@@ -204,7 +248,11 @@ impl std::fmt::Display for CutRelease {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let parent =
             self.parent.as_deref().map_or_else(|| "the first release".to_owned(), |parent| format!("on {parent}"));
-        write!(formatter, "release {} cut ({parent}) with {}", self.release_name, self.migrations.join(", "))
+        write!(formatter, "release {} cut ({parent}) with {}", self.release_name, self.migrations.join(", "))?;
+        if !self.schema_files.is_empty() {
+            write!(formatter, "; expected schema: {}", self.schema_files.join(", "))?;
+        }
+        Ok(())
     }
 }
 
@@ -272,8 +320,11 @@ mod tests {
         assert!(ReleaseCut::plan(&catalog, &layout, "development", RecordKind::Hash).is_err(), "a reserved name");
         let cut = ReleaseCut::plan(&catalog, &layout, "1.0.0", RecordKind::Hash).unwrap();
         assert_eq!(cut.parent(), None);
-        let cut = cut.apply().unwrap();
-        assert_eq!(cut.to_string(), "release 1.0.0 cut (the first release) with 0001_a");
+        let cut = cut.apply(&DatabaseSchema::default()).unwrap();
+        assert_eq!(
+            cut.to_string(),
+            "release 1.0.0 cut (the first release) with 0001_a; expected schema: migrations/rel/1.0.0/schema.json"
+        );
 
         let (layout, settings) = MigrationsLayout::locate(&root).unwrap();
         let tree = layout.scan(&settings).unwrap();
@@ -283,6 +334,7 @@ mod tests {
         assert_eq!(settings.releases[0].checksums[0].checksum, catalog.migrations()[0].checksum.to_hex());
         assert_eq!(settings.development_parent.as_deref(), Some("1.0.0"));
         assert_eq!(tree.releases[0].migrations[0].migration_id, "0001_a");
+        assert_eq!(tree.releases[0].expected_schema.as_ref().map(|files| files.schema.1), Some(SchemaFileFormat::Json));
         assert!(tree.development.is_empty());
     }
 

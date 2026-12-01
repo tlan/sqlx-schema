@@ -58,12 +58,43 @@ pub trait MigrationCode: Send + Sync {
     async fn abort(&self, _connection: &mut PgConnection, _context: &MigrationContext) -> MigrationCodeResult {
         Ok(())
     }
+
+    /// The steps when this is the merged code of a squash
+    /// ([`Steps`](crate::Steps)), whose SQL between the originals' code
+    /// lives only in the code file: `release retire` puts it into the
+    /// baseline. `None` (the default) for any other code.
+    fn merged_steps(&self) -> Option<crate::Steps> {
+        None
+    }
 }
 
 /// Where a simulated crash happens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FaultPoint {
+    /// Right after this many pre files committed, before the next pre file.
+    AfterPreFile(u32),
+    /// Right after this many post files committed, before the next post file.
+    AfterPostFile(u32),
+    /// Right after the pre file with this number ran outside a transaction
+    /// (a statement PostgreSQL refuses in one), before it is recorded.
+    UnrecordedPreFile(u32),
+    /// The same for a post file.
+    UnrecordedPostFile(u32),
+    /// Right after the run recorded that it starts the statement of the pre
+    /// file with this number (one that runs outside a transaction), before
+    /// the statement runs.
+    StartedPreFile(u32),
+    /// The same for a post file.
+    StartedPostFile(u32),
+    /// Partway through the statement of the pre file with this number (one
+    /// that runs outside a transaction): a second session holds a lock the
+    /// statement waits for after its first commit, and the statement is
+    /// cancelled while it waits, as a crash there would leave it (an invalid
+    /// index, a pending detach). Needs [`FaultInjector::interrupt_at`].
+    InterruptedPreFile(u32),
+    /// The same for a post file.
+    InterruptedPostFile(u32),
     /// Right after the pre phase committed.
     AfterPrePhase,
     /// Right after the code reported this many committed batches (1-based).
@@ -80,7 +111,19 @@ pub struct FaultInjector {
     direction: Direction,
     fail_at: Option<FaultPoint>,
     delay_after_each_batch: Option<Duration>,
+    /// Where the second session of an interruption connects.
+    interrupting_session: Option<InterruptingSession>,
     triggered: AtomicBool,
+}
+
+/// The connect options of an interruption's second session; never printed
+/// (they may hold a password).
+struct InterruptingSession(sqlx::postgres::PgConnectOptions);
+
+impl std::fmt::Debug for InterruptingSession {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("InterruptingSession(..)")
+    }
 }
 
 /// Error returned when a simulated crash is triggered.
@@ -103,7 +146,26 @@ impl FaultInjector {
             direction,
             fail_at: Some(point),
             delay_after_each_batch: None,
+            interrupting_session: None,
             triggered: AtomicBool::new(false),
+        }
+    }
+
+    /// Interrupt the statement of a file that runs outside a transaction
+    /// partway (`point` is [`FaultPoint::InterruptedPreFile`] or
+    /// [`FaultPoint::InterruptedPostFile`]), using a second session to the
+    /// same database at `connect_options`. Statements that never wait for
+    /// another session's lock (`VACUUM`, a reindex of a table without
+    /// indexes) run to the end instead, and the injector does not trigger.
+    pub fn interrupt_at(
+        migration: MigrationId,
+        direction: Direction,
+        point: FaultPoint,
+        connect_options: sqlx::postgres::PgConnectOptions,
+    ) -> Self {
+        FaultInjector {
+            interrupting_session: Some(InterruptingSession(connect_options)),
+            ..FaultInjector::fail_at(migration, direction, point)
         }
     }
 
@@ -115,6 +177,7 @@ impl FaultInjector {
             direction,
             fail_at: None,
             delay_after_each_batch: Some(delay),
+            interrupting_session: None,
             triggered: AtomicBool::new(false),
         }
     }
@@ -137,6 +200,20 @@ impl FaultInjector {
             return Err(Box::new(SimulatedCrash { migration, direction, point }));
         }
         Ok(())
+    }
+
+    /// The second session's connect options when `point` is the configured
+    /// interruption and has not happened yet.
+    pub(crate) fn interruption(
+        &self,
+        migration: MigrationId,
+        direction: Direction,
+        point: FaultPoint,
+    ) -> Option<&sqlx::postgres::PgConnectOptions> {
+        let pending = self.applies_to(migration, direction)
+            && self.fail_at == Some(point)
+            && !self.triggered.load(Ordering::SeqCst);
+        if pending { self.interrupting_session.as_ref().map(|session| &session.0) } else { None }
     }
 
     async fn after_batch(
@@ -271,6 +348,8 @@ impl MigrationContext {
     }
 
     /// The checkpoint saved by an earlier, interrupted run of this direction.
+    /// It reads the state table with the connection's current role: code
+    /// that switched role (`SET ROLE`) must keep one that can read it.
     pub async fn load_checkpoint<T: DeserializeOwned>(
         &self,
         connection: &mut PgConnection,
@@ -282,7 +361,11 @@ impl MigrationContext {
     }
 
     /// Save a checkpoint. Call it inside the transaction of the batch it
-    /// describes, so the batch and the checkpoint commit together.
+    /// describes, so the batch and the checkpoint commit together. It
+    /// writes the state table with the connection's current role, which is
+    /// not reset (that would undo the code's role in the middle of its
+    /// batch): code that switched role (`SET ROLE`) must keep, or restore
+    /// first, one that can write it.
     pub async fn save_checkpoint<T: Serialize + Sync>(
         &self,
         connection: &mut PgConnection,

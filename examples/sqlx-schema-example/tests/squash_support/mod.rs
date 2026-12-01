@@ -8,10 +8,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use sqlx_schema::layout::{LoadedDirectionFiles, LoadedSqlFile, MigrationsLayout, ReplacedMigrations};
+use sqlx_schema::layout::{
+    LoadedDirectionFiles, LoadedSqlFile, MigrationsLayout, ReplacedMigrations, SchemaFileFormat,
+};
+use sqlx_schema::schema::SchemaFormat;
 use sqlx_schema::{
     CatalogDefinition, DeclaredDependency, DirectionFiles, EmbeddedMigration, EmbeddedMigrations, EmbeddedSource,
-    MigrationCatalog, ReleaseDefinition, ReleasedChecksum, ReplacedSet, Satisfies, SqlFile, Squashed,
+    ExpectedSchema, MigrationCatalog, ReleaseDefinition, ReleasedChecksum, ReplacedSet, Satisfies, SqlFile, Squashed,
 };
 use sqlx_schema_example::{EMBEDDED_MIGRATIONS, MIGRATION_DEFINITIONS};
 
@@ -99,6 +102,12 @@ fn copy_directory(source: &Path, target: &Path) {
     }
 }
 
+/// The catalog of the migration set in `crate_directory`, as
+/// [`MigrationsCopy::catalog`] builds it.
+pub fn catalog_of(crate_directory: &Path) -> MigrationCatalog {
+    catalog_from_directory(crate_directory, &[])
+}
+
 /// What `embed_migrations!` would produce for the migration set in
 /// `crate_directory`, built at run time. Strings are leaked to `'static`,
 /// which is fine in a test.
@@ -145,17 +154,29 @@ fn catalog_from_directory(crate_directory: &Path, extra: &[sqlx_schema::Migratio
         .iter()
         .zip(&tree.releases)
         .map(|(release, folder)| {
-            ReleaseDefinition::released(
+            let definition = ReleaseDefinition::released(
                 leak(&release.name),
                 release.parent.as_deref().map(leak),
                 leak_ids(folder.migrations.iter().map(|migration| migration.migration_id.as_str()).collect()),
-            )
+            );
+            match &folder.expected_schema {
+                None => definition,
+                Some(files) => definition.with_expected_schema(ExpectedSchema {
+                    format: match files.schema.1 {
+                        SchemaFileFormat::Json => SchemaFormat::Json,
+                        SchemaFileFormat::Yaml => SchemaFormat::Yaml,
+                    },
+                    text: leak(&fs::read_to_string(&files.schema.0).unwrap()),
+                    sql: files.sql.as_ref().map(|path| leak(&fs::read_to_string(path).unwrap())),
+                }),
+            }
         })
         .collect();
-    releases.push(ReleaseDefinition::development(
-        leak(settings.development_parent.as_deref().unwrap_or_default()),
-        leak_ids(tree.development.iter().map(|migration| migration.migration_id.as_str()).collect()),
-    ));
+    let development = leak_ids(tree.development.iter().map(|migration| migration.migration_id.as_str()).collect());
+    releases.push(match settings.development_parent.as_deref() {
+        Some(parent) => ReleaseDefinition::development(leak(parent), development),
+        None => ReleaseDefinition::first_development(development),
+    });
     let satisfies: Vec<Satisfies> = settings
         .satisfies
         .iter()

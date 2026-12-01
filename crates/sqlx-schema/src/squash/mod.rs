@@ -20,6 +20,7 @@
 mod draft;
 mod proposal;
 
+pub(crate) use draft::numbered_files;
 pub use draft::{DraftMigration, ExecutableSquash, SquashDraft};
 pub use proposal::{
     AcceptedSquash, ProposedMigration, ReplacedMigration, SQUASH_FILE, SquashFile, SquashProposal, SquashRequest,

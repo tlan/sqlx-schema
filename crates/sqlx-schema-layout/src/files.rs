@@ -20,9 +20,9 @@ pub enum FileDirection {
 /// Which part of a direction a file belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FilePhase {
-    /// `*.pre[.n].sql`: before the code, in one transaction.
+    /// `*.pre[.n].sql`: before the code; each numbered file commits on its own.
     Pre,
-    /// `*.post[.n].sql`: after the code, in one transaction.
+    /// `*.post[.n].sql`: after the code; each numbered file commits on its own.
     Post,
     /// `*.abort.sql`: undoes the pre phase when a half-done direction is aborted.
     Abort,

@@ -8,6 +8,7 @@
 //!   sqlx-schema.toml        the settings and release tree (see [`settings`])
 //!   migrations/
 //!     rel/R2/               the migrations of release R2 (see [`tree`])
+//!       schema.json         its expected schema (`schema.yaml`; `schema.sql` for review)
 //!       0004_split_name/    one directory per migration (see [`files`])
 //!         up.pre.sql
 //!         up.post.sql
@@ -37,15 +38,18 @@ pub use naming::{NamingScheme, description_of};
 pub use problems::Problems;
 pub use settings::{
     ChecksumEntry, CopyEntry, DeclaredDependency, MigrationDependencies, NewRelease, RecordKind, ReleaseSettings,
-    ReplacedMigrations, SatisfiesEntry, Settings, SettingsEditor, SettingsError, SquashRecord, is_valid_checksum,
-    migration_token, release_name_problem,
+    ReplacedMigrations, SatisfiesEntry, SchemaFileFormat, SchemaSettings, Settings, SettingsEditor, SettingsError,
+    SquashRecord, is_valid_checksum, migration_token, release_name_problem,
 };
 /// For `sqlx-schema`'s own reading and writing of the layout's TOML files
 /// (proposals) with the same parser; not part of this crate's API (its
 /// version follows `toml_edit`'s, not this crate's).
 #[doc(hidden)]
 pub use toml_edit;
-pub use tree::{MigrationFolder, MigrationTree, MigrationsLayout, ReleaseFolder, TreeError};
+pub use tree::{
+    EXPECTED_SCHEMA_FILE_STEM, ExpectedSchemaFiles, MigrationFolder, MigrationTree, MigrationsLayout, ReleaseFolder,
+    TreeError,
+};
 
 /// SQL text as it is compared and checksummed: without a leading UTF-8 byte
 /// order mark (some Windows editors write one) and with CRLF line endings as

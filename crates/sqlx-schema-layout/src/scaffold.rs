@@ -267,7 +267,7 @@ pub fn new_migration(
     };
     write(
         &directory.join("up.pre.sql"),
-        &format!("-- {id}: the change, in one transaction with any other pre files.\n"),
+        &format!("-- {id}: the change. More pre files (up.pre.2.sql, ...) commit one after another.\n"),
     )?;
     write(&directory.join("down.pre.sql"), &format!("-- Undo {id}; delete this file if it cannot be undone.\n"))?;
     if code {

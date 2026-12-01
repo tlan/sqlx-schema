@@ -54,8 +54,10 @@ async fn retiring_folds_the_history_into_a_baseline_that_running_databases_recog
     let report = verifier.verify_squash(retirement.executable()).await.unwrap();
     verifier.shutdown().await.unwrap();
     assert!(!report.has_failures(), "{report}");
-    let retired = retirement.apply(&catalog).unwrap();
+    let retired = retirement.apply(&catalog, report.built_schema("squash")).unwrap();
     assert_eq!(retired.retired_releases, ["R1", "R1p1", "R1p2", "R1p3"]);
+    // R2 was cut before releases had expected schemas: the retirement writes one.
+    assert!(copy.release_folder("R2").join("schema.json").is_file());
     assert!(retired.to_string().starts_with("R2 is the root now, with 0001_baseline in place of 7 migrations"));
 
     let settings = copy.settings_text();
@@ -104,7 +106,7 @@ fn a_retirement_refuses_files_changed_since_it_was_planned() {
     // Edited during the verification.
     let edited = copy.release_folder("R1").join("0001_create_person/up.pre.sql");
     std::fs::write(&edited, std::fs::read_to_string(&edited).unwrap() + "\nCREATE TABLE extra (x int);\n").unwrap();
-    let error = retirement.apply(&catalog).unwrap_err().to_string();
+    let error = retirement.apply(&catalog, None).unwrap_err().to_string();
     assert!(error.contains("differ from this build"), "{error}");
     assert!(copy.release_folder("R1").exists(), "nothing was changed");
 }
@@ -132,7 +134,7 @@ fn a_retirement_keeps_the_holding_folder_of_one_that_could_not_be_undone() {
     let stranded = copy.proposals_folder().join(".retire").join("code").join("m0004_split_name.rs");
     std::fs::create_dir_all(stranded.parent().unwrap()).unwrap();
     std::fs::write(&stranded, "// stranded\n").unwrap();
-    let error = retirement.apply(&catalog).unwrap_err().to_string();
+    let error = retirement.apply(&catalog, None).unwrap_err().to_string();
     assert!(error.contains("left from an earlier retirement"), "{error}");
     assert!(stranded.is_file());
     assert!(copy.release_folder("R1").exists(), "nothing was changed");
@@ -146,7 +148,7 @@ fn a_retirement_edits_a_module_file_beside_the_code_folder() {
     std::fs::rename(source.join("migrations").join("mod.rs"), source.join("migrations.rs")).unwrap();
     let retirement =
         ReleaseRetirement::plan(&catalog, copy.layout(), &request("R2", &["R1p3"], RecordKind::Hash)).unwrap();
-    retirement.apply(&catalog).unwrap();
+    retirement.apply(&catalog, None).unwrap();
     let module = std::fs::read_to_string(source.join("migrations.rs")).unwrap();
     assert!(!module.contains("mod m0004_split_name"), "{module}");
     assert!(!source.join("migrations").join("mod.rs").exists());
@@ -195,7 +197,7 @@ fn a_kept_backport_copy_keeps_the_code_of_its_retired_original() {
     let catalog = Arc::new(copy.catalog_with(&[definition("0007_lowercase_email")]));
     let retirement =
         ReleaseRetirement::plan(&catalog, copy.layout(), &request("R2", &["R1p3"], RecordKind::Hash)).unwrap();
-    let retired = retirement.apply(&catalog).unwrap();
+    let retired = retirement.apply(&catalog, None).unwrap();
     assert!(
         retired
             .to_string()
@@ -222,12 +224,12 @@ fn a_retirement_that_fails_before_moving_anything_leaves_no_holding_folder() {
     std::fs::create_dir(&module).unwrap();
     let retirement =
         ReleaseRetirement::plan(&catalog, copy.layout(), &request("R2", &["R1p3"], RecordKind::Hash)).unwrap();
-    assert!(retirement.apply(&catalog).is_err());
+    assert!(retirement.apply(&catalog, None).is_err());
     assert!(!copy.proposals_folder().join(".retire").exists());
 
     std::fs::remove_dir(&module).unwrap();
     std::fs::write(&module, text).unwrap();
     let retirement =
         ReleaseRetirement::plan(&catalog, copy.layout(), &request("R2", &["R1p3"], RecordKind::Hash)).unwrap();
-    retirement.apply(&catalog).unwrap();
+    retirement.apply(&catalog, None).unwrap();
 }

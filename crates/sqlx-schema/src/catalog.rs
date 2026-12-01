@@ -762,6 +762,27 @@ fn configuration_problems(migration: &Migration) -> Problems {
         if files.abort.is_some() && !mode.is_abortable() {
             problems.push(format!("{place}: has {direction}.abort.sql but is not configured as abortable"));
         }
+        // Statements PostgreSQL refuses in a transaction run alone, outside
+        // one; an abort file runs in the abort's transaction.
+        for file in files.pre.iter().chain(files.post) {
+            if let Err(problem) = crate::sql_text::outside_transaction(file.sql) {
+                problems.push(format!("migration `{id}` {}: {problem}", file.file_name));
+            }
+        }
+        // A plain REINDEX alone may run there too (not of a partitioned
+        // relation on PostgreSQL 14+, which fails cleanly).
+        if let Some(file) = &files.abort
+            && !matches!(
+                crate::sql_text::outside_transaction(file.sql),
+                Ok(None | Some(crate::sql_text::OutsideTransaction::Reindex { concurrently: false, .. }))
+            )
+        {
+            problems.push(format!(
+                "migration `{id}` {}: an abort file runs in a transaction, so it cannot hold a statement \
+                 PostgreSQL refuses in one (e.g. CREATE INDEX CONCURRENTLY)",
+                file.file_name
+            ));
+        }
     }
     problems
 }
@@ -773,6 +794,58 @@ mod tests {
     use crate::release::ReleasedChecksum;
 
     const SQL: &[SqlFile] = &[SqlFile { file_name: "up.pre.sql", sql: "SELECT 1;" }];
+
+    #[test]
+    fn statements_outside_a_transaction_must_be_alone_named_and_not_in_abort_files() {
+        static FILES: &[SqlFile] = &[
+            SqlFile { file_name: "up.pre.sql", sql: "CREATE INDEX CONCURRENTLY a ON t (x); SELECT 1;" },
+            SqlFile { file_name: "up.pre.2.sql", sql: "CREATE INDEX CONCURRENTLY ON t (x);" },
+            SqlFile { file_name: "up.pre.3.sql", sql: "CREATE INDEX CONCURRENTLY b ON t (y);" },
+        ];
+        static MIGRATION: EmbeddedMigration = EmbeddedMigration {
+            id: "m",
+            up: DirectionFiles {
+                pre: FILES,
+                post: &[],
+                abort: Some(SqlFile { file_name: "up.abort.sql", sql: "DROP INDEX CONCURRENTLY b;" }),
+            },
+            down: DirectionFiles::EMPTY,
+            depends_on: &[],
+            copy_of: None,
+        };
+        let definition = MigrationDefinition {
+            up: ExecutionMode::Phased { resumable: true, abortable: true },
+            ..MigrationDefinition::defaults("m")
+        };
+        let migration = Migration::new(&MIGRATION, definition, ReleaseName::new("R1"));
+        let problems = configuration_problems(&migration).to_string();
+        assert!(problems.contains("up.pre.sql: a statement that cannot run in a transaction"), "{problems}");
+        assert!(problems.contains("up.pre.2.sql: CREATE INDEX CONCURRENTLY needs an index name"), "{problems}");
+        assert!(!problems.contains("up.pre.3.sql"), "{problems}");
+        assert!(problems.contains("up.abort.sql: an abort file runs in a transaction"), "{problems}");
+    }
+
+    #[test]
+    fn a_plain_reindex_alone_may_be_an_abort_file() {
+        static MIGRATION: EmbeddedMigration = EmbeddedMigration {
+            id: "m",
+            up: DirectionFiles {
+                pre: SQL,
+                post: &[],
+                abort: Some(SqlFile { file_name: "up.abort.sql", sql: "REINDEX TABLE t;" }),
+            },
+            down: DirectionFiles::EMPTY,
+            depends_on: &[],
+            copy_of: None,
+        };
+        let definition = MigrationDefinition {
+            up: ExecutionMode::Phased { resumable: true, abortable: true },
+            ..MigrationDefinition::defaults("m")
+        };
+        let migration = Migration::new(&MIGRATION, definition, ReleaseName::new("R1"));
+        let problems = configuration_problems(&migration).to_string();
+        assert!(problems.is_empty(), "{problems}");
+    }
 
     const fn migration(id: &'static str, depends_on: &'static [DeclaredDependency]) -> EmbeddedMigration {
         EmbeddedMigration {

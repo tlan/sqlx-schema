@@ -641,7 +641,7 @@ async fn execute_in(database: &TestDatabase, sql: &str) {
 /// security, policies and empty schemas.
 #[tokio::test]
 async fn schema_comparison_sees_domains_row_security_policies_and_empty_schemas() {
-    use sqlx_schema::verify::SchemaSnapshot;
+    use sqlx_schema::schema::DatabaseSchema;
 
     let server = TestServer::start().await;
     let first = server.create_database("verification_schema_first").await;
@@ -666,7 +666,7 @@ async fn schema_comparison_sees_domains_row_security_policies_and_empty_schemas(
     .await;
     let capture = async |database: &TestDatabase| {
         let mut connection = database.connect().await;
-        let snapshot = SchemaSnapshot::capture(&mut connection).await.unwrap();
+        let snapshot = DatabaseSchema::capture(&mut connection).await.unwrap();
         database.close(connection).await;
         snapshot
     };

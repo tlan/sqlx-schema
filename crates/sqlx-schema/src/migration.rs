@@ -95,14 +95,23 @@ impl fmt::Display for Direction {
     }
 }
 
-/// The last phase of a direction that committed.
+/// The last part of a direction that committed.
+///
+/// Each numbered SQL file of a phase (`up.pre.sql`, `up.pre.2.sql`, ...)
+/// commits on its own, so a direction may stop between two of them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Phase {
+    /// The first this many pre files committed; more pre files follow.
+    /// `PreFile(0)` is recorded before a first pre file that runs outside a
+    /// transaction (`CREATE INDEX CONCURRENTLY`, say).
+    PreFile(u32),
     /// The pre files committed; the code has not finished.
     PreDone,
     /// The code finished; the post files have not committed.
     CodeDone,
+    /// The first this many post files committed; more post files follow.
+    PostFile(u32),
     /// The direction is complete.
     PostDone,
     /// An abort started. From here only abort may continue, because the
@@ -111,36 +120,64 @@ pub enum Phase {
 }
 
 impl Phase {
-    /// The value stored in `migration_state.phase`.
-    pub const fn as_str(self) -> &'static str {
+    /// The value stored in `migration_state.phase`, e.g. `pre_done` or `pre_file_2`.
+    pub fn stored(self) -> String {
         match self {
-            Phase::PreDone => "pre_done",
-            Phase::CodeDone => "code_done",
-            Phase::PostDone => "post_done",
-            Phase::Aborting => "aborting",
+            Phase::PreFile(count) => format!("pre_file_{count}"),
+            Phase::PreDone => "pre_done".to_owned(),
+            Phase::CodeDone => "code_done".to_owned(),
+            Phase::PostFile(count) => format!("post_file_{count}"),
+            Phase::PostDone => "post_done".to_owned(),
+            Phase::Aborting => "aborting".to_owned(),
         }
     }
 
-    /// Parse a value written by [`Phase::as_str`].
+    /// Parse a value written by [`Phase::stored`].
     pub fn parse(text: &str) -> Option<Phase> {
+        let count = |rest: &str| rest.parse::<u32>().ok();
         match text {
             "pre_done" => Some(Phase::PreDone),
             "code_done" => Some(Phase::CodeDone),
             "post_done" => Some(Phase::PostDone),
             "aborting" => Some(Phase::Aborting),
-            _ => None,
+            _ => {
+                if let Some(rest) = text.strip_prefix("pre_file_") {
+                    count(rest).map(Phase::PreFile)
+                } else {
+                    text.strip_prefix("post_file_").and_then(count).map(Phase::PostFile)
+                }
+            }
         }
     }
 
     /// True for the phases that mean "started but not finished".
     pub const fn is_partial(self) -> bool {
-        matches!(self, Phase::PreDone | Phase::CodeDone | Phase::Aborting)
+        !matches!(self, Phase::PostDone)
+    }
+
+    /// Whether a direction stopped here can continue: always between SQL
+    /// files and when no code is half-done; while code may be half-done
+    /// (`PreDone` with code) only when `mode` is resumable. Never while
+    /// aborting.
+    pub(crate) const fn can_resume(self, mode: ExecutionMode, has_code: bool) -> bool {
+        match self {
+            Phase::Aborting | Phase::PostDone => false,
+            Phase::PreDone => !has_code || mode.is_resumable(),
+            Phase::PreFile(_) | Phase::CodeDone | Phase::PostFile(_) => true,
+        }
+    }
+
+    /// Whether a direction stopped here can be aborted: when `mode` is
+    /// abortable and no post file has committed (the abort undoes the pre
+    /// phase and the code, not post files).
+    pub const fn can_abort(self, mode: ExecutionMode) -> bool {
+        mode.is_abortable() && !matches!(self, Phase::PostFile(_) | Phase::PostDone)
     }
 }
 
 impl fmt::Display for Phase {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
+        formatter.write_str(&self.stored())
     }
 }
 
@@ -148,12 +185,15 @@ impl fmt::Display for Phase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ExecutionMode {
-    /// Pre files, code and post files in one transaction. A failure rolls
-    /// everything back, so there is never anything to resume or abort.
+    /// Pre files, code and post files in one transaction, except that each
+    /// numbered file commits on its own: the pre files before the last one
+    /// and the post files after the first one run in transactions of their
+    /// own. With one file per phase a failure rolls everything back; a run
+    /// stopped between numbered files is resumed with the next file.
     SingleTransaction,
-    /// Pre files in one transaction, then the code with its own
-    /// transactions, then post files in one transaction. Each phase is
-    /// recorded in the state table in the same transaction as its work.
+    /// Each pre file in its own transaction, then the code with its own
+    /// transactions, then each post file in its own transaction. Each part
+    /// is recorded in the state table in the same transaction as its work.
     Phased {
         /// A crash can be resumed: the code saves checkpoints or is idempotent.
         resumable: bool,
@@ -187,11 +227,12 @@ pub struct SqlFile {
 /// The SQL files of one direction of a migration.
 #[derive(Clone, Copy, Debug)]
 pub struct DirectionFiles {
-    /// Run in order, all in one transaction.
+    /// Run in order, each committing on its own (see [`ExecutionMode`]).
     pub pre: &'static [SqlFile],
-    /// Run in order, all in one transaction.
+    /// Run in order, each committing on its own (see [`ExecutionMode`]).
     pub post: &'static [SqlFile],
-    /// Undoes `pre` when a half-done direction is aborted.
+    /// Undoes `pre` when a half-done direction is aborted; it may find any
+    /// number of the pre files committed, as each commits on its own.
     pub abort: Option<SqlFile>,
 }
 
@@ -525,6 +566,21 @@ impl Migration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phases_between_files_are_stored_and_read_back() {
+        for phase in
+            [Phase::PreFile(2), Phase::PreDone, Phase::CodeDone, Phase::PostFile(1), Phase::PostDone, Phase::Aborting]
+        {
+            assert_eq!(Phase::parse(&phase.stored()), Some(phase));
+        }
+        assert_eq!(Phase::parse("post_file_x"), None);
+        let single = ExecutionMode::SingleTransaction;
+        let phased = ExecutionMode::Phased { resumable: false, abortable: true };
+        assert!(Phase::PreFile(1).can_resume(single, true) && !Phase::PreFile(1).can_abort(single));
+        assert!(!Phase::PreDone.can_resume(phased, true) && Phase::PreDone.can_resume(phased, false));
+        assert!(Phase::PostFile(1).can_resume(phased, true) && !Phase::PostFile(1).can_abort(phased));
+    }
 
     fn files(sql: &'static str) -> EmbeddedMigration {
         let files: &'static [SqlFile] = Box::leak(Box::new([SqlFile { file_name: "up.pre.sql", sql }]));

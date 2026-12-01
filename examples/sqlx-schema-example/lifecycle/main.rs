@@ -207,17 +207,34 @@ impl Project {
         Build { label: label.to_owned(), binary: kept }
     }
 
-    /// Move development migrations aside (to a feature branch), with their folders.
+    /// Move development migrations aside (to a feature branch), with their
+    /// folders and code files (and the code files' module declarations).
     fn set_aside(&self, ids: &[&str]) {
+        let code = self.app().join("src").join("migrations");
         for id in ids {
             fs::rename(self.development_folder().join(id), self.root.join(id)).unwrap();
+            let code_file = code.join(format!("m{id}.rs"));
+            if code_file.is_file() {
+                fs::rename(&code_file, self.root.join(format!("m{id}.rs"))).unwrap();
+                let module = fs::read_to_string(code.join("mod.rs")).unwrap();
+                let declaration = format!("pub mod m{id};\n");
+                assert!(module.contains(&declaration), "{module}");
+                fs::write(code.join("mod.rs"), module.replace(&declaration, "")).unwrap();
+            }
         }
     }
 
     /// Bring migrations set aside back (merge the feature branch).
     fn bring_back(&self, ids: &[&str]) {
+        let code = self.app().join("src").join("migrations");
         for id in ids {
             fs::rename(self.root.join(id), self.development_folder().join(id)).unwrap();
+            let code_file = self.root.join(format!("m{id}.rs"));
+            if code_file.is_file() {
+                fs::rename(&code_file, code.join(format!("m{id}.rs"))).unwrap();
+                let module = fs::read_to_string(code.join("mod.rs")).unwrap();
+                fs::write(code.join("mod.rs"), format!("{module}pub mod m{id};\n")).unwrap();
+            }
         }
     }
 }
@@ -325,10 +342,13 @@ async fn lifecycle(name: &str, record: &str) {
 
     // A feature branch adds two migrations and its build runs in lab F;
     // main squashes without them.
-    let add_note = project.migration(
+    // With code: squashed after the first squash's result, its SQL lies
+    // between two code steps, only in the merged code file.
+    let add_note = project.migration_with_code(
         "add_note",
         "ALTER TABLE person ADD COLUMN note text;\n",
         "ALTER TABLE person DROP COLUMN note;\n",
+        "UPDATE person SET note = 'none' WHERE note IS NULL",
     );
     let index_note =
         project.migration("index_note", "CREATE INDEX person_note ON person (note);\n", "DROP INDEX person_note;\n");
@@ -393,6 +413,11 @@ async fn lifecycle(name: &str, record: &str) {
     let r2 = project.build("r2");
     r2.upgrade(&production);
     assert_eq!(r2.release_of(&production), "R2");
+    // The cut wrote R2's expected schema, which the build embeds: production
+    // matches it, checked without a scratch server.
+    assert!(project.app().join("migrations/rel/R2/schema.json").is_file());
+    let verified = r2.run(&production, &["schema", "verify"]);
+    assert!(verified.starts_with("the schema matches R2's expected schema"), "{verified}");
     assert_eq!(production.count("SELECT count(*) FROM person WHERE phone = 'unknown' AND phone_filled").await, 50);
     for lab in [&lab_a, &lab_b, &lab_f] {
         assert_eq!(r2.upgrade(lab).trim(), "nothing to do", "{}", lab.name);
@@ -421,6 +446,12 @@ async fn lifecycle(name: &str, record: &str) {
     // The baseline replaced the merged migration: the record that led to it
     // leads nowhere now and is gone, leaving the baseline's.
     assert_eq!(project.squash_records(), ["0001_baseline"], "{}", project.settings_text());
+    // The SQL between the merged code's steps is in the baseline too.
+    let baseline: String = fs::read_dir(project.app().join("migrations").join("rel").join("R2").join("0001_baseline"))
+        .unwrap()
+        .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect();
+    assert!(baseline.contains("ADD COLUMN note"), "{baseline}");
     let retired = project.build("retired");
     assert_eq!(retired.release_of(&production), "R3");
     assert_eq!(retired.upgrade(&production).trim(), "nothing to do");
