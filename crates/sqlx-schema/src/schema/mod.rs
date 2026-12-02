@@ -10,9 +10,10 @@
 //!   needs it, so different objects never share a key) and a definition;
 //! * rendered as SQL ([`DatabaseSchema::render_sql`]): `CREATE` statements
 //!   in dependency order, which build the same schema on an empty database
-//!   (refused, [`DependencyCycle`], when a function's `BEGIN ATOMIC` body
-//!   reads a table that cannot be created without the function: a
-//!   partition key or generated column calls it);
+//!   (a function whose `BEGIN ATOMIC` body reads a table that cannot be
+//!   created without it, called by a partition key or generated column, is
+//!   created first as a placeholder and replaced; refused,
+//!   [`DependencyCycle`], only when its own signature needs that table);
 //! * written to and read from a file ([`SchemaFormat`]: JSON or YAML, with
 //!   a stable order, so a diff of the file is reviewable);
 //! * diffed into the changes that turn one schema into another

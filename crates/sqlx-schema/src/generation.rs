@@ -102,6 +102,14 @@ impl MigrationGeneration {
         Ok(MigrationGeneration { diff: SchemaDiff::new(current, desired.clone()), desired, empty })
     }
 
+    /// Lets the migration rewrite a table PostgreSQL cannot change in place
+    /// for an enum rebuild ([`SchemaDiff::allow_table_rewrite`]).
+    #[must_use]
+    pub fn allow_table_rewrite(mut self) -> Self {
+        self.diff = self.diff.allow_table_rewrite();
+        self
+    }
+
     /// Dropped columns and tables that may have been renamed; answer them in
     /// [`SchemaDiffOptions`].
     pub fn rename_questions(&self) -> Vec<RenameQuestion> {

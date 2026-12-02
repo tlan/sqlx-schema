@@ -6,7 +6,7 @@ members = ["crates/*", "examples/*"]
 edition = "2024"
 # The oldest Rust that builds and tests every feature (sqlx 0.9 needs 1.94).
 rust-version = "1.94"
-version = "0.3.0"
+version = "0.3.1"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/tlan/sqlx-schema"
 keywords = ["postgresql", "migrations", "sqlx", "schema", "database"]
@@ -20,9 +20,9 @@ missing_debug_implementations = "warn"
 
 [workspace.dependencies]
 # Crates of this workspace.
-sqlx-schema = { path = "crates/sqlx-schema", version = "0.3.0" }
-sqlx-schema-macros = { path = "crates/sqlx-schema-macros", version = "0.3.0" }
-sqlx-schema-layout = { path = "crates/sqlx-schema-layout", version = "0.3.0" }
+sqlx-schema = { path = "crates/sqlx-schema", version = "0.3.1" }
+sqlx-schema-macros = { path = "crates/sqlx-schema-macros", version = "0.3.1" }
+sqlx-schema-layout = { path = "crates/sqlx-schema-layout", version = "0.3.1" }
 
 # External crates.
 async-trait = "0.1.92"

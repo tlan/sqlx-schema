@@ -17,9 +17,12 @@
 //! it: the table or domain is created without those parts, which are
 //! added once the function exists, as `pg_dump` does. When the table
 //! still needs the function without them (a partition key or generated
-//! column calls it, neither of which can be added later), no order
-//! works, and rendering is refused ([`DependencyCycle`]) instead of
-//! returning SQL that fails.
+//! column calls it, neither of which can be added later), the function is
+//! created first as a placeholder (same signature, a PL/pgSQL body
+//! returning a fixed value) and replaced by its real definition once the table
+//! exists, which `pg_dump` does not do. Only when the function's own
+//! signature needs what is missing is rendering refused
+//! ([`DependencyCycle`]) instead of returning SQL that fails.
 //!
 //! The SQL is never trusted unchecked: commands build it on a scratch
 //! database and compare the result with the schema it came from.
@@ -67,6 +70,10 @@ enum Creatable<'schema> {
     Composite(&'schema super::CompositeType),
     Sequence(&'schema super::Sequence),
     Function(&'schema super::Function),
+    /// A function created first with a body that does nothing, replaced by
+    /// its real definition once what that needs exists, with the needs of
+    /// its signature.
+    FunctionPlaceholder(&'schema super::Function, Vec<String>, String),
     Table(&'schema Table, LeftOut),
     View(&'schema View),
     /// A column default left out of its table's `CREATE TABLE`.
@@ -80,7 +87,7 @@ enum Creatable<'schema> {
 }
 
 /// What `needs` has for `name` (nothing when it has no entry).
-fn needs_of<'map>(needs: &'map BTreeMap<String, Vec<String>>, name: &str) -> &'map [String] {
+pub(super) fn needs_of<'map>(needs: &'map BTreeMap<String, Vec<String>>, name: &str) -> &'map [String] {
     needs.get(name).map_or(&[], Vec::as_slice)
 }
 
@@ -92,7 +99,7 @@ impl<'schema> Creatable<'schema> {
             Creatable::Domain(..) => 1,
             Creatable::Composite(_) => 2,
             Creatable::Sequence(_) => 3,
-            Creatable::Function(_) => 4,
+            Creatable::Function(_) | Creatable::FunctionPlaceholder(..) => 4,
             Creatable::Table(..) => 5,
             Creatable::View(_) => 6,
             Creatable::ColumnDefault(..)
@@ -107,6 +114,7 @@ impl<'schema> Creatable<'schema> {
             Creatable::Domain(domain, _) => &domain.depends_on,
             Creatable::Composite(composite) => &composite.depends_on,
             Creatable::Function(function) => &function.depends_on,
+            Creatable::FunctionPlaceholder(_, needs, _) => needs,
             Creatable::Table(table, _) => &table.depends_on,
             Creatable::View(view) => &view.depends_on,
             Creatable::ColumnDefault(table, column) => needs_of(&table.defaults_depend_on, &column.name),
@@ -219,6 +227,39 @@ impl<'schema> Creatable<'schema> {
         (!parts.is_empty() && ready).then_some((left_out, parts))
     }
 
+    /// A placeholder for a function (not a procedure) whose real
+    /// definition is not ready: same name, parameters and result, a
+    /// PL/pgSQL body (never inlined) returning a fixed value,
+    /// `IMMUTABLE` (as a generated column or partition key requires; the
+    /// real definition sets its own). It needs what its signature names:
+    /// the function's needs whose name its header mentions as a word (a
+    /// false need only keeps the cycle). `None` when no value other than
+    /// null is known for its result and `schema` has a partitioned table:
+    /// PostgreSQL evaluates an immutable call with constant arguments while
+    /// creating the table, and `x + NULL` would make its key a constant,
+    /// which it refuses (whether a key reaches the function, maybe through
+    /// other functions, is not known for sure).
+    fn placeholder(&self, schema: &DatabaseSchema) -> Option<Creatable<'schema>> {
+        let Creatable::Function(function) = *self else { return None };
+        if function.kind != RoutineKind::Function {
+            return None;
+        }
+        let header = function_header(&function.definition);
+        let value = placeholder_value(schema, &header);
+        if value.is_none() && schema.tables.iter().any(|table| table.partition_key.is_some()) {
+            return None;
+        }
+        let text = header.join("\n");
+        let needs = function.depends_on.iter().filter(|need| mentions_word(&text, &need_name(need))).cloned().collect();
+        let body = match value {
+            PlaceholderValue::Bare => "RETURN;".to_owned(),
+            PlaceholderValue::Value(value) => format!("RETURN {value};"),
+            PlaceholderValue::Null => "RETURN NULL;".to_owned(),
+        };
+        let sql = format!("{text}\n LANGUAGE plpgsql\n IMMUTABLE\nAS $placeholder$BEGIN {body} END$placeholder$;");
+        Some(Creatable::FunctionPlaceholder(function, needs, sql))
+    }
+
     /// `ALTER ...` undoing a part added later (the down SQL of a diff).
     fn undo_part(&self) -> Option<String> {
         match self {
@@ -314,6 +355,7 @@ impl<'schema> Creatable<'schema> {
                 }
                 sql
             }
+            Creatable::FunctionPlaceholder(_, _, sql) => sql.clone(),
             Creatable::Table(table, left_out) => {
                 // Its constraints other than foreign keys come with it: a
                 // view grouping by its primary key, or a function body
@@ -415,7 +457,7 @@ pub(super) fn column_definition(column: &Column) -> String {
 }
 
 /// `CREATE TABLE`, the columns in `without_default` without their default.
-fn create_table(table: &Table, without_default: &BTreeSet<String>) -> String {
+pub(super) fn create_table(table: &Table, without_default: &BTreeSet<String>) -> String {
     let unlogged = if table.unlogged { "UNLOGGED " } else { "" };
     let mut sql = match &table.partition_of {
         Some(partition) => {
@@ -482,6 +524,137 @@ fn create_view_without_end(view: &View) -> String {
 /// The key of a view or materialized view, as the comparison names it.
 fn view_key(view: &View) -> String {
     format!("{} {}", if view.materialized { "materialized view" } else { "view" }, view.name)
+}
+
+/// The lines of a `pg_get_functiondef` text before its language, options
+/// and body: the `CREATE OR REPLACE FUNCTION name(parameters)` line and the
+/// `RETURNS` line.
+fn function_header(definition: &str) -> Vec<&str> {
+    definition
+        .lines()
+        .take_while(|line| {
+            let line = line.trim_start();
+            !(line.starts_with("AS ")
+                || line.starts_with("BEGIN")
+                || line.starts_with("LANGUAGE")
+                || line.starts_with("RETURN "))
+        })
+        .collect()
+}
+
+/// The last part of the name in a key (`table public.t` gives `t`,
+/// `function public.f(integer, text)` gives `f`), without quotes, to look
+/// for as a word.
+fn need_name(key: &str) -> String {
+    let name = key.split_once(' ').map_or(key, |(_, rest)| rest);
+    let name = name.strip_prefix("view ").unwrap_or(name);
+    let mut part = String::new();
+    let mut quoted = false;
+    for character in name.chars() {
+        match character {
+            '"' => quoted = !quoted,
+            '.' if !quoted => part.clear(),
+            '(' if !quoted => break,
+            other => part.push(other),
+        }
+    }
+    part
+}
+
+/// What a placeholder function returns.
+enum PlaceholderValue {
+    /// A plain `RETURN`: PL/pgSQL refuses a value where the result is
+    /// void, a set or made of `OUT` parameters.
+    Bare,
+    /// A fixed value of the result type.
+    Value(String),
+    /// Null: no fixed value is known for the result type.
+    Null,
+}
+
+impl PlaceholderValue {
+    fn is_none(&self) -> bool {
+        matches!(self, PlaceholderValue::Null)
+    }
+}
+
+/// What a placeholder with this `pg_get_functiondef` header returns: a
+/// value of its result type where one is known ([`value_of_type`]), so a
+/// call PostgreSQL evaluates while creating what uses it does not turn the
+/// expression around it into a constant.
+fn placeholder_value(schema: &DatabaseSchema, header: &[&str]) -> PlaceholderValue {
+    let returns = header.iter().map(|line| line.trim_start()).find_map(|line| line.strip_prefix("RETURNS "));
+    let parameters = header.first().copied().unwrap_or_default();
+    let Some(result) = returns else { return PlaceholderValue::Bare };
+    if result == "void"
+        || result.starts_with("SETOF ")
+        || result.starts_with("TABLE(")
+        || [" OUT ", "(OUT ", " INOUT ", "(INOUT "].iter().any(|mode| parameters.contains(mode))
+    {
+        return PlaceholderValue::Bare;
+    }
+    value_of_type(schema, result, 0).map_or(PlaceholderValue::Null, PlaceholderValue::Value)
+}
+
+/// A literal of type `data_type` (as `format_type` prints it) that is not
+/// null and that every value of the type accepts: built-in scalar types,
+/// arrays, ranges, an enum's first label, and a domain's base type's when
+/// the domain has no checks (`NOT NULL` accepts it; `None` for other types).
+fn value_of_type(schema: &DatabaseSchema, data_type: &str, depth: usize) -> Option<String> {
+    if data_type.ends_with("[]") {
+        return Some("'{}'".to_owned());
+    }
+    let printed = |name: &QualifiedName| {
+        data_type == name.sql()
+            || data_type
+                == format!(
+                    "{}.{}",
+                    quote::identifier_ignoring_keywords(&name.schema),
+                    quote::identifier_ignoring_keywords(&name.name)
+                )
+    };
+    if let Some(enumeration) = schema.enums.iter().find(|enumeration| printed(&enumeration.name)) {
+        return enumeration.labels.first().map(|label| quote::literal(label));
+    }
+    if let Some(domain) = schema.domains.iter().find(|domain| printed(&domain.name)) {
+        // A check may refuse any value picked here.
+        return (domain.constraints.is_empty() && depth < 8)
+            .then(|| value_of_type(schema, &domain.base_type, depth + 1))
+            .flatten();
+    }
+    // The type without modifiers: `numeric(10,2)`, `timestamp(3) with time zone`.
+    let mut base = String::new();
+    let mut nesting = 0;
+    for character in data_type.chars() {
+        match character {
+            '(' => nesting += 1,
+            ')' => nesting -= 1,
+            other if nesting == 0 => base.push(other),
+            _ => {}
+        }
+    }
+    let base = base.split_whitespace().collect::<Vec<_>>().join(" ");
+    let value = match base.as_str() {
+        // One rather than zero: a key dividing by it, or taking its
+        // logarithm, still builds.
+        "smallint" | "integer" | "bigint" | "numeric" | "real" | "double precision" | "money" | "oid" => "1",
+        // Text that also converts to a number or a boolean.
+        "text" | "character varying" | "character" | "name" | "\"char\"" => "'1'",
+        "bytea" | "tsvector" => "''",
+        "boolean" => "false",
+        "date" | "timestamp without time zone" | "timestamp with time zone" => "'epoch'",
+        "time without time zone" | "time with time zone" => "'00:00'",
+        "interval" => "'0'",
+        "uuid" => "'00000000-0000-0000-0000-000000000000'",
+        "json" | "jsonb" => "'null'",
+        "inet" | "cidr" => "'0.0.0.0'",
+        "macaddr" => "'00:00:00:00:00:00'",
+        "int4range" | "int8range" | "numrange" | "daterange" | "tsrange" | "tstzrange" => "'empty'",
+        "int4multirange" | "int8multirange" | "nummultirange" | "datemultirange" | "tsmultirange"
+        | "tstzmultirange" => "'{}'",
+        _ => return None,
+    };
+    Some(value.to_owned())
 }
 
 /// Whether `text` has `word` as a whole word, ignoring case (a function
@@ -744,14 +917,15 @@ pub(super) fn create_trigger(relation: &QualifiedName, trigger: &NamedStatement)
 }
 
 /// Objects that need each other in a way no order of `CREATE` statements
-/// satisfies: a function whose `BEGIN ATOMIC` body reads a table, called
-/// by what the table cannot be created without (its partition key, a
-/// generated column), or by the default or check of a table or domain on
-/// the way that cannot be added later either.
+/// satisfies, even with parts added later and placeholder functions: a
+/// function reading a table, called by what the table cannot be created
+/// without (its partition key, a generated column), whose own signature
+/// (parameter or result types) needs an object of the cycle.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 #[error(
-    "the schema cannot be rendered as SQL: a dependency cycle that no default or constraint added later breaks: {}",
+    "the schema cannot be rendered as SQL: a dependency cycle that neither a default or constraint added later nor a \
+     placeholder function breaks: {}",
     cycle_text(.objects)
 )]
 pub struct DependencyCycle {
@@ -844,8 +1018,9 @@ impl DatabaseSchema {
         // first table or domain that can be without the defaults and
         // constraints closing it, which are added once what they need
         // exists. Any other cycle (a partition key or generated column
-        // calling such a function) is recorded, and falls back to that
-        // order.
+        // calling such a function) is broken by a placeholder for one of
+        // its functions; one that is not either is recorded, and falls
+        // back to that order.
         let mut created: BTreeSet<String> = BTreeSet::new();
         let mut order = Vec::new();
         let mut cycles = Vec::new();
@@ -861,14 +1036,51 @@ impl DatabaseSchema {
                     object.without_parts_closing_a_cycle(unmet).map(|split| (index, split))
                 }),
             };
-            match (ready, split) {
-                (_, Some((index, (object, parts)))) => {
+            // No part added later helps (a partition key or generated
+            // column calls the function): a function of the cycle whose
+            // signature needs nothing missing is created first as a
+            // placeholder, and its real definition replaces it once ready.
+            let placeholder = match (ready, &split) {
+                (None, None) => {
+                    let cycle = cycle_among(&remaining, unmet);
+                    // Preferably a function a table of the cycle calls
+                    // itself (each object needs the next): what PostgreSQL
+                    // evaluates while creating the table is then the
+                    // placeholder's own value, not what a real function
+                    // makes of another's placeholder (`(f())[1]` of `'{}'`
+                    // is null again).
+                    let count = cycle.objects.len();
+                    let called_by_a_table = |index: usize| {
+                        cycle.objects.get((index + count - 1) % count).is_some_and(|key| key.starts_with("table "))
+                    };
+                    let (first, rest): (Vec<_>, Vec<_>) =
+                        cycle.objects.iter().enumerate().partition(|(index, _)| called_by_a_table(*index));
+                    let candidates = first.into_iter().chain(rest).map(|(_, key)| key);
+                    candidates.filter(|key| !created.contains(*key)).find_map(|key| {
+                        remaining
+                            .iter()
+                            .find(|(other, _)| other == key)
+                            .and_then(|(_, object)| object.placeholder(self))
+                            .filter(|placeholder| !placeholder.depends_on().iter().any(unmet))
+                            .map(|placeholder| (key.clone(), placeholder))
+                    })
+                }
+                _ => None,
+            };
+            match (ready, split, placeholder) {
+                (_, Some((index, (object, parts))), _) => {
                     let (key, _) = remaining.remove(index);
                     created.insert(key);
                     order.push(object);
                     remaining.extend(parts.into_iter().map(|part| (object_key(&part), part)));
                 }
-                (ready, None) => {
+                (None, None, Some((key, placeholder))) => {
+                    // The real definition stays, and is ready once what its
+                    // body reads exists; what calls the function is ready now.
+                    created.insert(key);
+                    order.push(placeholder);
+                }
+                (ready, None, _) => {
                     if ready.is_none() {
                         cycles.push(cycle_among(&remaining, unmet));
                     }
@@ -1004,6 +1216,29 @@ pub(super) fn create_statement(schema: &DatabaseSchema, key: &str) -> Option<Str
     schema.creation_order().into_iter().find(|object| object_key(object) == key).map(|object| object.sql())
 }
 
+/// The placeholder created for function `key` before its real definition
+/// (which then replaces it), as (key, SQL), when the dependency order needs
+/// one (for diffs).
+pub(super) fn placeholder_for(schema: &DatabaseSchema, key: &str) -> Option<(String, String)> {
+    schema.creation_order().into_iter().find_map(|object| match object {
+        Creatable::FunctionPlaceholder(function, ..) if format!("function {}", function.signature()) == key => {
+            Some((object_key(&object), object.sql()))
+        }
+        _ => None,
+    })
+}
+
+/// `CREATE DOMAIN` of `domain` with all its constraints and its default
+/// (for diffs).
+pub(super) fn create_domain(domain: &super::Domain) -> String {
+    Creatable::Domain(domain, LeftOut::default()).sql()
+}
+
+/// `CREATE TYPE ... AS (...)` of `composite` (for diffs).
+pub(super) fn create_composite_type(composite: &super::CompositeType) -> String {
+    Creatable::Composite(composite).sql()
+}
+
 /// The column defaults and constraints of the table or domain `key` that
 /// are added after it, as (key, up SQL, down SQL) (for diffs).
 pub(super) fn parts_added_later(schema: &DatabaseSchema, key: &str) -> Vec<(String, String, String)> {
@@ -1035,6 +1270,7 @@ fn object_key(object: &Creatable<'_>) -> String {
         Creatable::Composite(item) => format!("type {}", item.name),
         Creatable::Sequence(item) => format!("sequence {}", item.name),
         Creatable::Function(item) => format!("function {}", item.signature()),
+        Creatable::FunctionPlaceholder(item, ..) => format!("function placeholder {}", item.signature()),
         Creatable::Table(item, _) => format!("table {}", item.name),
         Creatable::View(item) => {
             format!("{} {}", if item.materialized { "materialized view" } else { "view" }, item.name)
@@ -1082,6 +1318,121 @@ mod tests {
         }
         let plain = "CREATE INDEX i ON public.t USING btree (k)";
         assert_eq!(create_index(None, plain), format!("{plain};"));
+    }
+
+    #[test]
+    fn a_placeholder_keeps_the_signature_and_returns_what_plpgsql_allows() {
+        let mut schema = DatabaseSchema::default();
+        schema.enums.push(super::super::EnumType {
+            name: QualifiedName::new("public", "mood"),
+            labels: vec!["it's fine".to_owned(), "sad".to_owned()],
+        });
+        let domain = |name: &str, checked: bool| super::super::Domain {
+            name: QualifiedName::new("public", name),
+            base_type: "integer".to_owned(),
+            not_null: false,
+            default: None,
+            collation: None,
+            constraints: if checked {
+                vec![super::super::DomainConstraint {
+                    name: "positive_check".to_owned(),
+                    definition: "CHECK ((VALUE > 0))".to_owned(),
+                }]
+            } else {
+                Vec::new()
+            },
+            depends_on: Vec::new(),
+            own_depends_on: Vec::new(),
+            constraints_depend_on: BTreeMap::new(),
+            default_depends_on: Vec::new(),
+        };
+        let mut required = domain("required", false);
+        required.not_null = true;
+        schema.domains = vec![domain("plain", false), domain("positive", true), required];
+        let function = |header: &str| super::super::Function {
+            name: QualifiedName::new("public", "f"),
+            arguments: String::new(),
+            argument_types: String::new(),
+            kind: RoutineKind::Function,
+            definition: format!("{header}\n LANGUAGE sql\n IMMUTABLE\nBEGIN ATOMIC\n SELECT 1;\nEND\n"),
+            depends_on: Vec::new(),
+        };
+        let placeholder = |schema: &DatabaseSchema, header: &str| {
+            let function = function(header);
+            Creatable::Function(&function).placeholder(schema).map(|placeholder| placeholder.sql())
+        };
+        assert_eq!(
+            placeholder(&schema, "CREATE OR REPLACE FUNCTION public.f(x integer)\n RETURNS integer").unwrap(),
+            "CREATE OR REPLACE FUNCTION public.f(x integer)\n RETURNS integer\n LANGUAGE plpgsql\n IMMUTABLE\nAS \
+             $placeholder$BEGIN RETURN 1; END$placeholder$;"
+        );
+        for (result, body) in [
+            ("numeric(10,2)", "RETURN 1;"),
+            ("timestamp(3) with time zone", "RETURN 'epoch';"),
+            ("character varying(20)", "RETURN '1';"),
+            ("boolean", "RETURN false;"),
+            ("public.mood", "RETURN 'it''s fine';"),
+            ("inet", "RETURN '0.0.0.0';"),
+            ("integer[]", "RETURN '{}';"),
+            ("jsonb", "RETURN 'null';"),
+            ("tstzrange", "RETURN 'empty';"),
+            ("public.plain", "RETURN 1;"),
+            ("public.required", "RETURN 1;"),
+            ("public.positive", "RETURN NULL;"),
+            ("point", "RETURN NULL;"),
+            ("void", "RETURN;"),
+            ("SETOF integer", "RETURN;"),
+            ("TABLE(n integer)", "RETURN;"),
+        ] {
+            let sql =
+                placeholder(&schema, &format!("CREATE OR REPLACE FUNCTION public.f()\n RETURNS {result}")).unwrap();
+            assert!(sql.contains(&format!("$placeholder$BEGIN {body} END$placeholder$")), "{result}: {sql}");
+        }
+        for header in [
+            "CREATE OR REPLACE FUNCTION public.f(x integer, OUT y integer)\n RETURNS integer",
+            "CREATE OR REPLACE FUNCTION public.f(INOUT y integer)\n RETURNS integer",
+        ] {
+            let sql = placeholder(&schema, header).unwrap();
+            assert!(sql.starts_with(header) && sql.contains("BEGIN RETURN; END"), "{sql}");
+        }
+        // A partition key calling it: null would fold `x + f()` into a
+        // constant, so no placeholder without a known value.
+        let mut table = Table {
+            name: QualifiedName::new("public", "t"),
+            unlogged: false,
+            partition_key: Some("RANGE ((x + public.f()))".to_owned()),
+            partition_of: None,
+            columns: Vec::new(),
+            constraints: Vec::new(),
+            indexes: Vec::new(),
+            triggers: Vec::new(),
+            replica_identity: None,
+            row_security: None,
+            policies: Vec::new(),
+            options: Vec::new(),
+            depends_on: Vec::new(),
+            defaults_depend_on: BTreeMap::new(),
+            constraints_depend_on: BTreeMap::new(),
+            own_depends_on: Vec::new(),
+            parts_depend_on: Vec::new(),
+        };
+        schema.tables.push(table.clone());
+        assert_eq!(placeholder(&schema, "CREATE OR REPLACE FUNCTION public.f()\n RETURNS point"), None);
+        assert!(placeholder(&schema, "CREATE OR REPLACE FUNCTION public.f()\n RETURNS integer").is_some());
+        // A key may reach it through other functions: any partitioned table counts.
+        table.partition_key = Some("RANGE ((x + public.g()))".to_owned());
+        schema.tables = vec![table];
+        assert_eq!(placeholder(&schema, "CREATE OR REPLACE FUNCTION public.f()\n RETURNS point"), None);
+        schema.tables.clear();
+        assert!(placeholder(&schema, "CREATE OR REPLACE FUNCTION public.f()\n RETURNS point").is_some());
+    }
+
+    #[test]
+    fn the_name_in_a_key_is_its_last_part_without_quotes() {
+        assert_eq!(need_name("table public.t"), "t");
+        assert_eq!(need_name("materialized view app.\"Sales.Totals\""), "Sales.Totals");
+        assert_eq!(need_name("function public.f(integer, text)"), "f");
+        assert_eq!(need_name("enum \"My Schema\".mood"), "mood");
     }
 
     #[test]

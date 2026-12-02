@@ -292,6 +292,12 @@ enum DevelopmentCommand {
         /// Every dropped column and table not named with --rename was dropped, not renamed.
         #[arg(long)]
         no_renames: bool,
+        /// When enum labels are removed or reordered, rewrite a table PostgreSQL cannot change in
+        /// place (a partition key using the enum; a generated column before PostgreSQL 17): it is
+        /// created again and every row copied, under a lock blocking all access to it. Without
+        /// this, such a table is left to do by hand.
+        #[arg(long)]
+        allow_table_rewrite: bool,
         #[command(flatten)]
         location: MigrationsLocation,
         #[command(flatten)]
@@ -776,7 +782,7 @@ impl CommandExecution {
                 println!("{adopted}");
                 Ok(ExitCode::SUCCESS)
             }
-            DevelopmentCommand::Generate { from, name, renames, no_renames, location, server } => {
+            DevelopmentCommand::Generate { from, name, renames, no_renames, allow_table_rewrite, location, server } => {
                 let layout = location.layout(&self.catalog)?;
                 let verification = server.resolve(VerificationChecks::NONE)?;
                 let mut options = SchemaDiffOptions { no_renames, ..Default::default() };
@@ -788,7 +794,11 @@ impl CommandExecution {
                 let desired = capture_schema(&from).await?;
                 let verifier = verification.start(self.catalog.clone(), self.hooks.clone()).await?;
                 let result = async {
-                    let generation = MigrationGeneration::prepare(&verifier, &self.catalog, &layout, desired).await?;
+                    let mut generation =
+                        MigrationGeneration::prepare(&verifier, &self.catalog, &layout, desired).await?;
+                    if allow_table_rewrite {
+                        generation = generation.allow_table_rewrite();
+                    }
                     ask_renames(&generation.rename_questions(), &mut options)?;
                     generation.write(&verifier, &self.catalog, &layout, &name, &options).await
                 }

@@ -28,8 +28,8 @@ use std::fmt;
 use super::quote;
 use super::render::{self, add_constraint, column_definition, create_index, create_policy, create_trigger};
 use super::{
-    Column, CompositeType, ConstraintKind, DatabaseSchema, Domain, EnumType, Function, Identity, IdentityKind,
-    NamedStatement, QualifiedName, Sequence, Table, View,
+    Column, CompositeAttribute, CompositeType, ConstraintKind, DatabaseSchema, Domain, EnumType, Function, Identity,
+    IdentityKind, NamedStatement, QualifiedName, Sequence, Table, View,
 };
 use crate::error::Error;
 
@@ -267,6 +267,8 @@ enum Added {
 pub struct SchemaDiff {
     current: DatabaseSchema,
     desired: DatabaseSchema,
+    /// See [`SchemaDiff::allow_table_rewrite`].
+    allow_table_rewrite: bool,
 }
 
 /// Phases of the up SQL, in order; the down SQL runs them backwards.
@@ -315,6 +317,14 @@ enum Phase {
     /// Enums whose labels are removed or reordered, rebuilt once the schema
     /// is the desired one otherwise (with what depends on them).
     RecreateEnum,
+    /// Views and routines (and what needs them) reading a composite type
+    /// rebuilt in [`Phase::RecreateEnum`], created once it has its new
+    /// attributes ([`Steps::after_rebuild`]); the down SQL drops them before
+    /// rebuilding it as it was.
+    CreateAfterRebuild,
+    /// The materialized views created here filled, when some are created
+    /// in [`Phase::CreateAfterRebuild`].
+    RefreshAfterRebuild,
     /// After the main file: each new index on an existing table, built
     /// concurrently in a file of its own.
     CreateIndexConcurrently,
@@ -368,6 +378,9 @@ struct Steps {
     function_bodies: bool,
     /// Names given to `SET NOT NULL` helper checks, per table.
     not_null_checks: BTreeSet<(QualifiedName, String)>,
+    /// The keys of the creations made after a composite type's rebuild
+    /// ([`Phase::CreateAfterRebuild`]), which the rebuilds leave alone.
+    after_rebuild: BTreeSet<String>,
 }
 
 impl Steps {
@@ -383,7 +396,9 @@ impl Steps {
 
     fn push(&mut self, phase: Phase, subject: Option<Subject>, up: String, down: String) {
         let down = if down.is_empty() { Vec::new() } else { vec![down] };
-        self.steps.entry(phase).or_default().push(Step { up: vec![up], down, subject });
+        // An empty up (a change the up SQL makes otherwise) adds nothing.
+        let up = if up.is_empty() { Vec::new() } else { vec![up] };
+        self.steps.entry(phase).or_default().push(Step { up, down, subject });
     }
 
     /// A name for the check that lets `SET NOT NULL` skip its scan, used by
@@ -427,6 +442,32 @@ impl Steps {
 
     fn note(&mut self, note: impl Into<String>) {
         self.notes.push(note.into());
+    }
+
+    /// The keys of the pending creations of views and routines that need
+    /// one of `holders` (what holds a composite type rebuilt), and of those
+    /// needing one of them: created after the rebuild, once the type has its
+    /// new attributes ([`Phase::CreateAfterRebuild`]).
+    fn needing(&self, desired: &DatabaseSchema, holders: &BTreeSet<String>) -> BTreeSet<String> {
+        let mut after: BTreeSet<String> = BTreeSet::new();
+        if holders.is_empty() {
+            return after;
+        }
+        let dependencies = render::creation_dependencies(desired);
+        let needs_of = |key: &str| dependencies.get(key).map_or(&[][..], Vec::as_slice);
+        loop {
+            let before = after.len();
+            for creation in &self.creates {
+                let reads_type = (is_view_key(&creation.key) || creation.key.starts_with("function "))
+                    && needs_of(&creation.key).iter().any(|need| holders.contains(need));
+                if reads_type || needs_of(&creation.key).iter().any(|need| after.contains(need)) {
+                    after.insert(creation.key.clone());
+                }
+            }
+            if after.len() == before {
+                return after;
+            }
+        }
     }
 
     /// The pending creations in the desired schema's dependency order,
@@ -489,8 +530,11 @@ impl Steps {
         }
         let mut early_steps = Vec::new();
         let mut late_nodes = Vec::new();
+        let mut after_nodes = Vec::new();
+        let after = std::mem::take(&mut self.after_rebuild);
         for creation in creates {
-            let is_late = late.contains(&creation.key);
+            let is_after = after.contains(&creation.key);
+            let is_late = late.contains(&creation.key) || is_after;
             let mut down = creation.down;
             if let Some(restore) = creation.restore {
                 if is_late {
@@ -519,15 +563,55 @@ impl Steps {
             }
             let down = if down.is_empty() { Vec::new() } else { vec![down] };
             let step = Step { up: vec![creation.up], down, subject: None };
-            if is_late {
+            if is_after {
+                let needs = needs_of(&creation.key).to_vec();
+                after_nodes.push(LateNode { key: Some(creation.key), needs, step });
+            } else if is_late {
                 let needs = needs_of(&creation.key).to_vec();
                 late_nodes.push(LateNode { key: Some(creation.key), needs, step });
             } else {
                 early_steps.push(step);
             }
         }
-        late_nodes.extend(self.take_steps_needing(&late, needs_of, &quoted_names(desired)));
+        let names = quoted_names(desired);
+        // Changes of existing objects naming one created after a rebuild
+        // (a default calling such a routine) go after it too.
+        if !after.is_empty() {
+            after_nodes.extend(self.take_steps_needing(&after, needs_of, &names));
+        }
+        late_nodes.extend(self.take_steps_needing(&late, needs_of, &names));
         let late_steps = LateNode::in_dependency_order(late_nodes);
+        let after_steps = LateNode::in_dependency_order(after_nodes);
+        if !after.is_empty() {
+            // Filled once those exist.
+            let refreshes = self.steps.remove(&Phase::RefreshMaterializedView).unwrap_or_default();
+            self.steps.entry(Phase::RefreshAfterRebuild).or_default().extend(refreshes);
+            // What else the migration adds before the rebuild cannot name
+            // them (an index, trigger or policy calling such a routine).
+            let early = [
+                Phase::SequenceOwner,
+                Phase::CreateIndex,
+                Phase::AddForeignKey,
+                Phase::CreateTrigger,
+                Phase::RowSecurity,
+                Phase::ReplicaIdentity,
+                Phase::CreatePolicy,
+            ];
+            for phase in early {
+                for step in self.steps.get(&phase).into_iter().flatten() {
+                    let text = step.up.join("\n");
+                    for key in after.iter().filter(|key| names.get(*key).is_some_and(|name| mentions(&text, name))) {
+                        self.manual.push(ManualChange {
+                            object: key.clone(),
+                            reason: "reads a composite type rebuilt here and is named by an index, trigger or \
+                                     policy the migration adds before that rebuild; add that by hand after it"
+                                .to_owned(),
+                        });
+                    }
+                }
+            }
+        }
+        self.steps.entry(Phase::CreateAfterRebuild).or_default().extend(after_steps);
         for (phase, placed) in [(Phase::CreateObject, early_steps), (Phase::CreateView, late_steps)] {
             let phase = self.steps.entry(phase).or_default();
             let others = std::mem::take(phase);
@@ -817,7 +901,20 @@ fn sequence_owner(sequence: &Sequence) -> String {
 impl SchemaDiff {
     /// The diff from `current` (what the database has) to `desired`.
     pub fn new(current: DatabaseSchema, desired: DatabaseSchema) -> Self {
-        SchemaDiff { current, desired }
+        SchemaDiff { current, desired, allow_table_rewrite: false }
+    }
+
+    /// Lets an enum rebuild (labels removed or reordered) rewrite a table
+    /// PostgreSQL cannot change in place: one whose partition key uses the
+    /// enum, or before PostgreSQL 17 one whose generated column does. The
+    /// table (with its partitions) is created again and every row copied
+    /// into it, under a lock that blocks all access to it meanwhile; its
+    /// owner, privileges and comments are kept. Without this such a table
+    /// is left to a person.
+    #[must_use]
+    pub fn allow_table_rewrite(mut self) -> Self {
+        self.allow_table_rewrite = true;
+        self
     }
 
     /// Dropped columns and tables that may have been renamed: a column
@@ -1003,6 +1100,7 @@ impl SchemaDiff {
             table_renames: &table_renames,
             column_renames: &column_renames,
             desired: &self.desired,
+            allow_table_rewrite: self.allow_table_rewrite,
         };
         differ.run(&mut steps);
         Ok(finish(steps, rename_report))
@@ -1042,6 +1140,13 @@ fn finish(steps: Steps, renames: Vec<String>) -> SchemaDiffResult {
     down.extend(down_of(&|phase| phase.restores_originals() && phase != Phase::AddEnumLabel));
     down.extend(steps.restored_functions.iter().cloned());
     down.extend(down_of(&|phase| phase == Phase::AddEnumLabel));
+    // A file saving what objects it drops keep ([`KeptObject`]) first
+    // creates the table for it.
+    for statements in [&mut main, &mut down] {
+        if statements.iter().any(|statement| statement.contains("DELETE FROM pg_temp.sqlx_schema_kept")) {
+            statements.insert(0, KEPT_TABLE.to_owned());
+        }
+    }
     if steps.function_bodies {
         // A function in SQL may use a table created after it in the same
         // migration; `pg_dump` turns the check off the same way.
@@ -1346,20 +1451,61 @@ struct Differ<'schema> {
     /// Renamed columns, in the order they are renamed.
     column_renames: &'schema [ColumnRename],
     desired: &'schema DatabaseSchema,
+    /// [`SchemaDiff::allow_table_rewrite`].
+    allow_table_rewrite: bool,
 }
 
 impl Differ<'_> {
     fn run(&self, steps: &mut Steps) {
         self.namespaces(steps);
-        self.enums(steps);
-        self.domains(steps);
-        self.composite_types(steps);
+        let mut type_rebuilds = self.enums(steps);
+        type_rebuilds.extend(self.domains(steps));
+        let composite_rebuilds = self.composite_types(steps);
+        // What holds a composite type rebuilt (the types and tables built
+        // on it): views and routines the migration creates or changes that
+        // need any of it are created after the rebuild.
+        let holders: BTreeSet<String> = composite_rebuilds
+            .iter()
+            .flat_map(|rebuild| {
+                [self.current, self.desired]
+                    .into_iter()
+                    .flat_map(|schema| TypesBuiltOn::of(schema, &rebuild.key).built_on)
+            })
+            .collect();
+        type_rebuilds.extend(composite_rebuilds);
         self.sequences(steps);
         let blocked = self.views_blocked_by_manual_changes();
-        let rebuilt = self.objects_to_rebuild(steps, &blocked);
+        // Routines taking or returning such a type, and views and routines
+        // reading any of these (directly or through each other: a view may
+        // read an attribute through an unchanged view), before or after, count
+        // too.
+        let mut readers = holders.clone();
+        loop {
+            let before = readers.len();
+            let schemas = [self.current, self.desired];
+            let views =
+                schemas.iter().flat_map(|schema| schema.views.iter().map(|view| (view_key(view), &view.depends_on)));
+            let functions = schemas.iter().flat_map(|schema| {
+                schema
+                    .functions
+                    .iter()
+                    .map(|function| (format!("function {}", function.signature()), &function.depends_on))
+            });
+            for (key, needs) in views.chain(functions) {
+                if needs.iter().any(|need| readers.contains(need)) {
+                    readers.insert(key);
+                }
+            }
+            if readers.len() == before {
+                break;
+            }
+        }
+        let rebuilt = self.objects_to_rebuild(steps, &blocked, &readers);
         self.functions(steps, &rebuilt);
         self.tables(steps, &rebuilt);
         self.views(steps, &rebuilt, &blocked);
+        steps.after_rebuild = steps.needing(self.desired, &readers);
+        self.rebuild_types(steps, &type_rebuilds, &rebuilt, &blocked);
         steps.place_creates(self.desired);
         self.unsupported(steps);
     }
@@ -1435,7 +1581,17 @@ impl Differ<'_> {
 
     fn create_object(&self, steps: &mut Steps, key: &str, drop: String) {
         if let Some(create) = render::create_statement(self.desired, key) {
-            steps.creates.push(Creation::new(key, create, drop));
+            match render::placeholder_for(self.desired, key) {
+                // A function in a cycle no part added later breaks: created
+                // first as a placeholder, replaced once what it reads
+                // exists. The down SQL puts the placeholder back, so the
+                // function no longer needs what is dropped before it.
+                Some((placeholder_key, placeholder)) => {
+                    steps.creates.push(Creation::new(placeholder_key, placeholder.clone(), drop));
+                    steps.creates.push(Creation::new(key, create, placeholder));
+                }
+                None => steps.creates.push(Creation::new(key, create, drop)),
+            }
             // Parts closing a dependency cycle, added once what they need exists.
             steps.creates.extend(
                 render::parts_added_later(self.desired, key)
@@ -1445,12 +1601,30 @@ impl Differ<'_> {
         }
     }
 
-    fn enums(&self, steps: &mut Steps) {
+    /// Enums; returns those the up SQL rebuilds ([`Differ::rebuild_enums`]
+    /// writes that once the views are known).
+    fn enums(&self, steps: &mut Steps) -> Vec<PendingRebuild> {
+        let mut rebuilds = Vec::new();
         for desired in &self.desired.enums {
             let key = format!("enum {}", desired.name);
             match self.current.enums.iter().find(|current| current.name == desired.name) {
                 None => self.create_object(steps, &key, format!("DROP TYPE {};", desired.name.sql())),
-                Some(current) if current.labels != desired.labels => self.enum_labels(steps, current, desired),
+                Some(current) if current.labels != desired.labels => {
+                    if self.enum_labels(steps, current, desired) {
+                        rebuilds.push(PendingRebuild {
+                            key: key.clone(),
+                            name: desired.name.clone(),
+                            create: enum_create(&desired.name, &desired.labels),
+                            after_columns: Vec::new(),
+                            why: "labels are removed or reordered, so the up SQL rebuilds the type; rows holding a \
+                                  removed label make it fail"
+                                .to_owned(),
+                            refused: "labels removed or reordered".to_owned(),
+                            shapes: None,
+                            undo: None,
+                        });
+                    }
+                }
                 Some(_) => {}
             }
         }
@@ -1459,12 +1633,298 @@ impl Differ<'_> {
                 steps.manual(format!("enum {}", current.name), "dropped; drop it by hand once nothing uses it");
             }
         }
+        rebuilds
+    }
+
+    /// The up SQL's rebuild of each enum in `rebuilds`, at the end of the
+    /// direction. Its materialized views are filled again as they are then:
+    /// one the migration creates or rebuilds (outside `blocked`) as the
+    /// desired schema has it, another as the database does (whether a
+    /// materialized view holds rows is not compared, so the desired
+    /// schema's flag need not be the database's).
+    fn rebuild_types(
+        &self,
+        steps: &mut Steps,
+        rebuilds: &[PendingRebuild],
+        rebuilt: &BTreeSet<String>,
+        blocked: &BTreeSet<String>,
+    ) {
+        if rebuilds.is_empty() {
+            return;
+        }
+        let mut in_database = self.schema_with_manual_changes_left();
+        // Created after the rebuilds ([`Phase::CreateAfterRebuild`]).
+        let after = &steps.after_rebuild;
+        in_database.views.retain(|view| !after.contains(&view_key(view)));
+        in_database.functions.retain(|function| !after.contains(&format!("function {}", function.signature())));
+        in_database.tables.retain(|table| !after.contains(&format!("table {}", table.name)));
+        in_database.domains.retain(|domain| !after.contains(&format!("domain {}", domain.name)));
+        in_database.composite_types.retain(|composite| !after.contains(&format!("type {}", composite.name)));
+        for view in in_database.views.iter_mut().filter(|view| view.materialized) {
+            let key = view_key(view);
+            let created = !blocked.contains(&key)
+                && (rebuilt.contains(&key) || !self.current.views.iter().any(|current| view_key(current) == key));
+            if created {
+                continue;
+            }
+            if let Some(current) = self.current.views.iter().find(|current| view_key(current) == key) {
+                view.populated = current.populated;
+            }
+        }
+        for pending in rebuilds {
+            let object = &pending.key;
+            if let Some(shapes) = &pending.shapes
+                && let Some(reason) = self.composite_conflict(&in_database, pending, shapes, &steps.after_rebuild)
+            {
+                steps.manual(object.clone(), format!("{}; {reason}", pending.refused));
+                continue;
+            }
+            let later = self.later_files();
+            let change = TypeChange {
+                schema: &in_database,
+                key: &pending.key,
+                name: &pending.name,
+                create: &pending.create,
+                after_columns: &pending.after_columns,
+                later: Some(&later),
+                server_major_version: self.current.server_major_version,
+                allow_table_rewrite: self.allow_table_rewrite,
+                shapes: pending.shapes.as_ref(),
+            };
+            let result = recreate_type(&change);
+            // The down SQL's rebuild back, at the same point of the down SQL
+            // (the database then is as here).
+            let undone = pending.undo.as_ref().map(|undo| {
+                if let Some(reason) = undo.shapes.as_ref().and_then(|shapes| nulls_refused(self.original, shapes)) {
+                    return (undo, Err(reason));
+                }
+                let change = TypeChange {
+                    create: &undo.create,
+                    after_columns: &undo.after_columns,
+                    shapes: undo.shapes.as_ref(),
+                    name: &undo.name,
+                    ..change
+                };
+                (undo, recreate_type(&change))
+            });
+            // A composite type rebuilt has its new attributes for the
+            // rebuilds after it (of a type built on it, say).
+            if result.is_ok()
+                && let Some(rebuilt) = self.desired.composite_types.iter().find(|item| item.name == pending.name)
+                && let Some(held) = in_database.composite_types.iter_mut().find(|item| item.name == pending.name)
+                && pending.shapes.is_some()
+            {
+                held.clone_from(rebuilt);
+            }
+            let mut down = String::new();
+            if let Some((undo, undone)) = undone {
+                match undone {
+                    Ok(rebuild) => {
+                        steps.function_bodies |= rebuild.routines;
+                        down = rebuild.sql;
+                        steps.note(format!("{object}: {}", undo.why));
+                        for key in rebuild.left_empty {
+                            steps.note(format!(
+                                "{key}: recreated WITH NO DATA by the down SQL's rebuild of {object}, since a \
+                                 materialized view it reads holds no rows; refresh it once that one does"
+                            ));
+                        }
+                    }
+                    Err(reason) => steps
+                        .down_manual
+                        .push(ManualChange { object: object.clone(), reason: format!("{}: {reason}", undo.refused) }),
+                }
+            }
+            match result {
+                Ok(rebuild) => {
+                    steps.function_bodies |= rebuild.routines;
+                    steps.add(Phase::RecreateEnum, rebuild.sql, down);
+                    steps.note(format!("{object}: {}", pending.why));
+                    for key in rebuild.left_empty {
+                        steps.note(format!(
+                            "{key}: recreated WITH NO DATA by the rebuild of {object}, since a materialized view it \
+                             reads holds no rows here; refresh it once that one does"
+                        ));
+                    }
+                }
+                Err(reason) => steps.manual(object.clone(), format!("{}; {reason}", pending.refused)),
+            }
+        }
+    }
+
+    /// Why the rebuild of composite type `pending` (`shapes`) cannot be
+    /// generated, if it cannot: in `schema` (the database at the rebuild,
+    /// as the down SQL finds it again), a definition on what holds the type
+    /// (a domain's check or default; a table's default, generated
+    /// expression, constraint, index, trigger or policy) names the type (a
+    /// `ROW(...)::type` maps attributes by position) or an attribute only
+    /// one side has: the migration adds it before the rebuild, or the
+    /// down SQL's rebuild back creates it again with the other attributes.
+    /// Also when something other than a view or routine is created after
+    /// the rebuild (`after`), or something created before it needs such.
+    fn composite_conflict(
+        &self,
+        schema: &DatabaseSchema,
+        pending: &PendingRebuild,
+        shapes: &CompositeShapes,
+        after: &BTreeSet<String>,
+    ) -> Option<String> {
+        if let Some(reason) = nulls_refused(schema, shapes) {
+            return Some(reason);
+        }
+        if let Some(key) = after.iter().find(|key| !is_view_key(key) && !key.starts_with("function ")) {
+            return Some(format!("{key} needs what is created after the rebuild; change it by hand"));
+        }
+        let dependencies = render::creation_dependencies(self.desired);
+        if let Some((key, _)) = dependencies
+            .iter()
+            .find(|(key, needs)| !after.contains(*key) && needs.iter().any(|need| after.contains(need)))
+        {
+            return Some(format!(
+                "{key} needs a view or routine created after the rebuild (it reads the type); change it by hand"
+            ));
+        }
+        // An index, trigger or policy (whose needs are kept apart) the
+        // migration adds before the rebuild cannot call one either.
+        let parts = self
+            .desired
+            .tables
+            .iter()
+            .map(|table| (format!("table {}", table.name), &table.parts_depend_on))
+            .chain(self.desired.views.iter().map(|view| (view_key(view), &view.parts_depend_on)));
+        for (key, needs) in parts {
+            if !after.contains(&key) && needs.iter().any(|need| after.contains(need)) {
+                return Some(format!(
+                    "an index, trigger or policy of {key} needs a view or routine created after the rebuild (it \
+                     reads the type); change it by hand"
+                ));
+            }
+        }
+        let one_side: Vec<String> = shapes
+            .before
+            .iter()
+            .filter(|attribute| !shapes.after.iter().any(|other| other.name == attribute.name))
+            .chain(
+                shapes.after.iter().filter(|attribute| !shapes.before.iter().any(|other| other.name == attribute.name)),
+            )
+            .map(|attribute| quote::identifier(&attribute.name))
+            .collect();
+        // A typed `NULL` (as PostgreSQL writes a `CASE` without `ELSE`)
+        // holds no attributes.
+        let null_spellings = [
+            format!("NULL::{}", pending.name.sql()),
+            format!(
+                "NULL::{}.{}",
+                quote::identifier_ignoring_keywords(&pending.name.schema),
+                quote::identifier_ignoring_keywords(&pending.name.name)
+            ),
+        ];
+        // An attribute whose type or collation changes: a definition the
+        // migration does not change reads it validly on both sides; a new
+        // or changed one is added before the rebuild (and re-parsed after
+        // the rebuild back), so it may read it only with the new type.
+        let retyped: Vec<String> = shapes
+            .after
+            .iter()
+            .filter(|attribute| {
+                shapes.before.iter().any(|other| {
+                    other.name == attribute.name
+                        && (other.data_type != attribute.data_type || other.collation != attribute.collation)
+                })
+            })
+            .map(|attribute| quote::identifier(&attribute.name))
+            .collect();
+        let unchanged: BTreeSet<&str> = self
+            .current
+            .domains
+            .iter()
+            .flat_map(|domain| {
+                domain
+                    .constraints
+                    .iter()
+                    .map(|constraint| constraint.definition.as_str())
+                    .chain(domain.default.as_deref())
+            })
+            .chain(self.current.tables.iter().flat_map(|table| {
+                table
+                    .columns
+                    .iter()
+                    .flat_map(|column| {
+                        column
+                            .default
+                            .as_deref()
+                            .into_iter()
+                            .chain(column.generated.as_ref().map(|generated| generated.expression.as_str()))
+                    })
+                    .chain(table.constraints.iter().map(|constraint| constraint.definition.as_str()))
+                    .chain(table.indexes.iter().chain(&table.triggers).map(|statement| statement.definition.as_str()))
+                    .chain(
+                        table
+                            .policies
+                            .iter()
+                            .flat_map(|policy| policy.using.as_deref().into_iter().chain(policy.with_check.as_deref())),
+                    )
+            }))
+            .collect();
+        let names = |text: &str| {
+            let cleaned = null_spellings.iter().fold(text.to_owned(), |text, spelling| text.replace(spelling, "NULL"));
+            mentions(&cleaned, &pending.name.name)
+                || one_side.iter().any(|name| mentions(&cleaned, name))
+                || (!unchanged.contains(text) && retyped.iter().any(|name| mentions(&cleaned, name)))
+        };
+        // What holds the type, and every definition naming it or reading
+        // what holds it (a policy's subquery, a cast to it on any table).
+        let holders = TypesBuiltOn::of(schema, &pending.key).built_on;
+        let holder_names: Vec<&str> = schema
+            .domains
+            .iter()
+            .map(|domain| (format!("domain {}", domain.name), &domain.name))
+            .chain(schema.composite_types.iter().map(|composite| (format!("type {}", composite.name), &composite.name)))
+            .chain(schema.tables.iter().map(|table| (format!("table {}", table.name), &table.name)))
+            .filter(|(key, _)| holders.contains(key))
+            .map(|(_, name)| name.name.as_str())
+            .collect();
+        let breaks = |holder: bool, text: &str| {
+            names(text) && (holder || holder_names.iter().any(|name| mentions(text, &quote::identifier(name))))
+        };
+        let mut naming: Vec<String> = Vec::new();
+        for domain in &schema.domains {
+            let holder = holders.contains(&format!("domain {}", domain.name));
+            if domain.constraints.iter().any(|constraint| breaks(holder, &constraint.definition))
+                || domain.default.as_deref().is_some_and(|default| breaks(holder, default))
+            {
+                naming.push(format!("domain {}", domain.name));
+            }
+        }
+        for table in &schema.tables {
+            let holder = holders.contains(&format!("table {}", table.name));
+            let mut expressions = table
+                .columns
+                .iter()
+                .flat_map(|column| {
+                    column.default.iter().chain(column.generated.iter().map(|generated| &generated.expression))
+                })
+                .chain(table.constraints.iter().map(|constraint| &constraint.definition))
+                .chain(table.indexes.iter().chain(&table.triggers).map(|statement| &statement.definition))
+                .chain(table.policies.iter().flat_map(|policy| policy.using.iter().chain(&policy.with_check)));
+            if expressions.any(|expression| breaks(holder, expression)) {
+                naming.push(format!("table {}", table.name));
+            }
+        }
+        (!naming.is_empty()).then(|| {
+            format!(
+                "{} name the type or an attribute only one side has, which the rebuild cannot order around; change \
+                 it by hand",
+                naming.join(", ")
+            )
+        })
     }
 
     /// Labels a direction lacks are added first (in place, committed before
     /// the rest may use them); when labels go away or change order, the type
     /// is rebuilt at the end of that direction.
-    fn enum_labels(&self, steps: &mut Steps, current: &EnumType, desired: &EnumType) {
+    /// Whether the up SQL rebuilds the type (its SQL comes later).
+    fn enum_labels(&self, steps: &mut Steps, current: &EnumType, desired: &EnumType) -> bool {
         let object = format!("enum {}", desired.name);
         for statement in label_additions(&desired.name, &current.labels, &desired.labels) {
             steps.add(Phase::AddEnumLabel, statement, "");
@@ -1473,16 +1933,24 @@ impl Differ<'_> {
         // when the rebuild is left to a person, it removes none.
         let mut removes_labels = false;
         if !adds_labels_only(&current.labels, &desired.labels) {
+            // Whether it can be generated does not depend on which
+            // materialized views hold rows ([`Differ::rebuild_enums`]).
             let in_database = self.schema_with_manual_changes_left();
-            match recreate_enum(&in_database, &desired.name, &desired.labels, Some(&self.later_files())) {
-                Ok(sql) => {
-                    removes_labels = true;
-                    steps.add(Phase::RecreateEnum, sql, "");
-                    steps.note(format!(
-                        "{object}: labels are removed or reordered, so the up SQL rebuilds the type; rows holding a \
-                         removed label make it fail"
-                    ));
-                }
+            let later = self.later_files();
+            let create = enum_create(&desired.name, &desired.labels);
+            let change = TypeChange {
+                schema: &in_database,
+                key: &object,
+                name: &desired.name,
+                create: &create,
+                after_columns: &[],
+                later: Some(&later),
+                server_major_version: self.current.server_major_version,
+                allow_table_rewrite: self.allow_table_rewrite,
+                shapes: None,
+            };
+            match recreate_type(&change) {
+                Ok(_) => removes_labels = true,
                 Err(reason) => steps.manual(object.clone(), format!("labels removed or reordered; {reason}")),
             }
         }
@@ -1492,19 +1960,54 @@ impl Differ<'_> {
         if !adds_labels_only(&desired.labels, &current.labels) {
             // `original` is the schema before the migration, which the down
             // SQL has restored when it gets here.
-            match recreate_enum(self.original, &current.name, &current.labels, None) {
-                Ok(sql) => {
-                    steps.add_down(Phase::AddEnumLabel, sql);
+            self.rebuild_down(
+                steps,
+                &PendingRebuild {
+                    key: object,
+                    name: current.name.clone(),
+                    create: enum_create(&current.name, &current.labels),
+                    after_columns: Vec::new(),
+                    why: "the down SQL rebuilds the type with its old labels; rows holding a new label make it fail"
+                        .to_owned(),
+                    refused: "the down SQL cannot remove the new labels".to_owned(),
+                    shapes: None,
+                    undo: None,
+                },
+            );
+        }
+        removes_labels
+    }
+
+    /// The down SQL's rebuild of `rebuild`'s type as it was, last (once the
+    /// originals are restored), from the original schema.
+    fn rebuild_down(&self, steps: &mut Steps, rebuild: &PendingRebuild) {
+        let change = TypeChange {
+            schema: self.original,
+            key: &rebuild.key,
+            name: &rebuild.name,
+            create: &rebuild.create,
+            after_columns: &rebuild.after_columns,
+            later: None,
+            server_major_version: self.current.server_major_version,
+            allow_table_rewrite: self.allow_table_rewrite,
+            shapes: rebuild.shapes.as_ref(),
+        };
+        let object = &rebuild.key;
+        match recreate_type(&change) {
+            Ok(result) => {
+                steps.function_bodies |= result.routines;
+                steps.add_down(Phase::AddEnumLabel, result.sql);
+                steps.note(format!("{object}: {}", rebuild.why));
+                for key in result.left_empty {
                     steps.note(format!(
-                        "{object}: the down SQL rebuilds the type with its old labels; rows holding a new label make \
-                         it fail"
+                        "{key}: recreated WITH NO DATA by the down SQL's rebuild of {object}, since a materialized \
+                         view it reads holds no rows; refresh it once that one does"
                     ));
                 }
-                Err(reason) => steps.down_manual.push(ManualChange {
-                    object,
-                    reason: format!("the down SQL cannot remove the new labels: {reason}"),
-                }),
             }
+            Err(reason) => steps
+                .down_manual
+                .push(ManualChange { object: object.clone(), reason: format!("{}: {reason}", rebuild.refused) }),
         }
     }
 
@@ -1514,7 +2017,7 @@ impl Differ<'_> {
     /// dropped by hand are still there (less the foreign keys dropped
     /// because a key they use goes), so are column types and generated
     /// expressions changed by hand, composite types whose attributes
-    /// change by hand, domains whose base type or collation changes by
+    /// change other than at the end (rebuilt there), domains whose base type or collation changes by
     /// hand, views left to a person, and functions left because such
     /// objects use them.
     fn schema_with_manual_changes_left(&self) -> DatabaseSchema {
@@ -1557,8 +2060,8 @@ impl Differ<'_> {
             .cloned()
             .collect();
         schema.domains.extend(left);
-        // Attributes dropped, changed or reordered are left to a person too
-        // (only ones added at the end are generated).
+        // Attributes dropped, changed or reordered are as they were until
+        // the type is rebuilt (only ones added at the end change in place).
         schema.composite_types.retain(|desired| {
             self.current
                 .composite_types
@@ -1589,12 +2092,70 @@ impl Differ<'_> {
         schema
     }
 
-    fn domains(&self, steps: &mut Steps) {
+    /// Domains; returns those the up SQL rebuilds ([`Differ::rebuild_types`]).
+    fn domains(&self, steps: &mut Steps) -> Vec<PendingRebuild> {
+        let mut rebuilds = Vec::new();
         for desired in &self.desired.domains {
             let key = format!("domain {}", desired.name);
             match self.current.domains.iter().find(|current| current.name == desired.name) {
                 None => self.create_object(steps, &key, format!("DROP DOMAIN {};", desired.name.sql())),
-                Some(current) => domain_changes(steps, current, desired),
+                Some(current) => {
+                    // A change PostgreSQL cannot make in place (a base type
+                    // or collation; a check or NOT NULL added while an
+                    // array or composite type holds it) rebuilds it as an
+                    // enum is rebuilt, in that direction.
+                    let both = [self.current, self.desired];
+                    let up_rebuilds = domain_needs_rebuild(&both, current, desired);
+                    let down_rebuilds = domain_needs_rebuild(&both, desired, current);
+                    domain_changes(steps, current, desired, Directions { up: !up_rebuilds, down: !down_rebuilds });
+                    let created = |schema: &DatabaseSchema| {
+                        schema
+                            .domains
+                            .iter()
+                            .find(|domain| domain.name == desired.name)
+                            .map(|domain| domain_without_unvalidated(domain, &[]))
+                    };
+                    if up_rebuilds {
+                        match created(self.desired) {
+                            Some((create, after_columns)) => rebuilds.push(PendingRebuild {
+                                key: key.clone(),
+                                name: desired.name.clone(),
+                                create,
+                                after_columns,
+                                why: "it changes in a way PostgreSQL cannot make in place, so the up SQL rebuilds \
+                                      it; values its new definition refuses make it fail"
+                                    .to_owned(),
+                                refused: "its definition changes in a way PostgreSQL cannot make in place".to_owned(),
+                                shapes: None,
+                                undo: None,
+                            }),
+                            None => steps.manual(key.clone(), "its definition changes; change it by hand"),
+                        }
+                    }
+                    if down_rebuilds {
+                        match created(self.original) {
+                            Some((create, after_columns)) => self.rebuild_down(
+                                steps,
+                                &PendingRebuild {
+                                    key: key.clone(),
+                                    name: current.name.clone(),
+                                    create,
+                                    after_columns,
+                                    why: "the down SQL rebuilds it as it was; values its old definition refuses \
+                                          make it fail"
+                                        .to_owned(),
+                                    refused: "the down SQL cannot change it back in place".to_owned(),
+                                    shapes: None,
+                                    undo: None,
+                                },
+                            ),
+                            None => steps.down_manual.push(ManualChange {
+                                object: key.clone(),
+                                reason: "the down SQL cannot change it back; change it by hand".to_owned(),
+                            }),
+                        }
+                    }
+                }
             }
         }
         for current in &self.current.domains {
@@ -1602,22 +2163,78 @@ impl Differ<'_> {
                 steps.manual(format!("domain {}", current.name), "dropped; drop it by hand once nothing uses it");
             }
         }
+        rebuilds
     }
 
-    fn composite_types(&self, steps: &mut Steps) {
-        for desired in &self.desired.composite_types {
+    /// Composite types; returns those the up SQL rebuilds
+    /// ([`Differ::rebuild_types`]), in creation order (one built on another
+    /// after it).
+    fn composite_types(&self, steps: &mut Steps) -> Vec<PendingRebuild> {
+        let mut rebuilds = Vec::new();
+        let order = render::creation_keys(self.desired);
+        let mut desired_types: Vec<&CompositeType> = self.desired.composite_types.iter().collect();
+        desired_types.sort_by_key(|item| {
+            let key = format!("type {}", item.name);
+            order.iter().position(|object| *object == key)
+        });
+        for desired in desired_types {
             let key = format!("type {}", desired.name);
-            match self.current.composite_types.iter().find(|current| current.name == desired.name) {
-                None => self.create_object(steps, &key, format!("DROP TYPE {};", desired.name.sql())),
-                Some(current) if current.attributes != desired.attributes => composite_changes(steps, current, desired),
-                Some(_) => {}
+            let Some(current) = self.current.composite_types.iter().find(|current| current.name == desired.name) else {
+                self.create_object(steps, &key, format!("DROP TYPE {};", desired.name.sql()));
+                continue;
+            };
+            if current.attributes == desired.attributes {
+                continue;
             }
+            // Attributes added at the end are added in place (and dropped in
+            // place by the down SQL); PostgreSQL cannot change an
+            // attribute's type while a column uses the type, nor reorder
+            // attributes, so other changes rebuild it as an enum is
+            // rebuilt, converting its values attribute by attribute, in
+            // that direction.
+            let up_in_place = desired.attributes.starts_with(&current.attributes);
+            let down_in_place = up_in_place || current.attributes.starts_with(&desired.attributes);
+            composite_changes(steps, current, desired, Directions { up: up_in_place, down: down_in_place });
+            if up_in_place {
+                continue;
+            }
+            // The down SQL rebuilds it back in the same step, unless it
+            // only adds attributes back (in place).
+            let undo = (!down_in_place).then(|| {
+                Box::new(PendingRebuild {
+                    key: key.clone(),
+                    name: current.name.clone(),
+                    create: render::create_composite_type(current),
+                    after_columns: Vec::new(),
+                    why: format!("the down SQL rebuilds it as it was{}", attribute_losses(desired, current)),
+                    refused: "the down SQL cannot change its attributes back in place".to_owned(),
+                    shapes: Some(CompositeShapes {
+                        before: desired.attributes.clone(),
+                        after: current.attributes.clone(),
+                    }),
+                    undo: None,
+                })
+            });
+            rebuilds.push(PendingRebuild {
+                key: key.clone(),
+                name: desired.name.clone(),
+                create: render::create_composite_type(desired),
+                after_columns: Vec::new(),
+                why: format!(
+                    "its attributes change in a way PostgreSQL cannot make in place, so the up SQL rebuilds it{}",
+                    attribute_losses(current, desired)
+                ),
+                refused: "attributes dropped, changed or reordered".to_owned(),
+                shapes: Some(CompositeShapes { before: current.attributes.clone(), after: desired.attributes.clone() }),
+                undo,
+            });
         }
         for current in &self.current.composite_types {
             if !self.desired.composite_types.iter().any(|desired| desired.name == current.name) {
                 steps.manual(format!("type {}", current.name), "dropped; drop it by hand once nothing uses it");
             }
         }
+        rebuilds
     }
 
     fn sequences(&self, steps: &mut Steps) {
@@ -1671,8 +2288,14 @@ impl Differ<'_> {
                         let up = render::create_statement(self.desired, &key).unwrap_or_default();
                         steps.creates.push(Creation {
                             key,
-                            up: format!("{}\n{up}", render::drop_routine(current)),
-                            down: render::drop_routine(desired),
+                            up: kept_create(
+                                KeptObject::Routine(desired),
+                                &kept_drop(
+                                    KeptObject::Routine(current),
+                                    &format!("{}\n{up}", render::drop_routine(current)),
+                                ),
+                            ),
+                            down: kept_drop(KeptObject::Routine(desired), &render::drop_routine(desired)),
                             restore: Some(self.restore(current)),
                         });
                     } else {
@@ -1790,14 +2413,17 @@ impl Differ<'_> {
     /// How the down SQL recreates `function` (current, renames applied).
     fn restore(&self, function: &Function) -> Restore {
         let late_undo = if self.used_by(&format!("function {}", function.signature())).is_empty() {
-            LateUndo::Drop(render::drop_routine(function))
+            LateUndo::Drop(kept_drop(KeptObject::Routine(function), &render::drop_routine(function)))
         } else {
             match self.with_column_renames(function) {
                 Ok(definition) => LateUndo::Replace(statement_text(&definition)),
                 Err(reason) => LateUndo::Manual(reason),
             }
         };
-        Restore { original: statement_text(&self.original_definition(function)), late_undo }
+        // A replacement that dropped it (a changed header) restores what it
+        // kept; otherwise nothing was saved and this does nothing.
+        let original = kept_create(KeptObject::Routine(function), &statement_text(&self.original_definition(function)));
+        Restore { original, late_undo }
     }
 
     /// `function`'s definition (table renames applied) with the column
@@ -1901,7 +2527,11 @@ impl Differ<'_> {
                                 current.name.sql(),
                                 quote::identifier(&constraint.name)
                             ),
-                            add_constraint(original, restored),
+                            foreign_key_checked(
+                                &[self.current, self.original],
+                                restored,
+                                &add_constraint(original, restored),
+                            ),
                         );
                     }
                     if reads_rebuilt_view(current) {
@@ -2051,8 +2681,27 @@ impl Differ<'_> {
     /// depending on those. Not views `blocked` by a change left to a
     /// person, nor functions something else uses (a column default, a
     /// check, a domain), which are left to a person.
-    fn objects_to_rebuild(&self, steps: &mut Steps, blocked: &BTreeSet<String>) -> BTreeSet<String> {
+    fn objects_to_rebuild(
+        &self,
+        steps: &mut Steps,
+        blocked: &BTreeSet<String>,
+        readers: &BTreeSet<String>,
+    ) -> BTreeSet<String> {
         let mut rebuilt = self.views_to_rebuild();
+        // A routine changing that needs what reads a composite type rebuilt
+        // (its new body may read a new attribute; its old one keeps what the
+        // rebuild drops) is dropped first and created after the rebuild
+        // ([`Steps::after_rebuild`]).
+        for current in &self.current.functions {
+            let key = format!("function {}", current.signature());
+            if self.desired.functions.iter().any(|desired| {
+                desired.signature() == current.signature()
+                    && desired.definition != current.definition
+                    && desired.depends_on.iter().chain(&current.depends_on).any(|need| readers.contains(need))
+            }) {
+                rebuilt.insert(key);
+            }
+        }
         let dropped_constraints = self.dropped_constraints();
         let function_key = |function: &Function| format!("function {}", function.signature());
         let views = self.current.views.iter().map(|view| (view_key(view), &view.depends_on));
@@ -2192,14 +2841,18 @@ impl Differ<'_> {
         for key in current_order.iter().rev().filter(|key| rebuilt.contains(*key)) {
             if let Some(view) = self.current.views.iter().find(|view| view_key(view) == *key) {
                 let original = self.original.views.iter().find(|view| view_key(view) == *key).unwrap_or(view);
-                steps.add(Phase::DropView, drop_view(view), create_view_with_parts(original));
+                steps.add(
+                    Phase::DropView,
+                    kept_drop(KeptObject::view(view), &drop_view(view)),
+                    kept_create(KeptObject::view(original), &create_view_with_parts(original)),
+                );
             } else if let Some(function) =
                 self.current.functions.iter().find(|function| format!("function {}", function.signature()) == *key)
             {
                 steps.add(
                     Phase::DropView,
-                    render::drop_routine(function),
-                    statement_text(&self.original_definition(function)),
+                    kept_drop(KeptObject::Routine(function), &render::drop_routine(function)),
+                    kept_create(KeptObject::Routine(function), &statement_text(&self.original_definition(function))),
                 );
                 steps.function_bodies = true;
             }
@@ -2212,7 +2865,12 @@ impl Differ<'_> {
                     self.desired.functions.iter().find(|function| format!("function {}", function.signature()) == *key)
                 && let Some(create) = render::create_statement(self.desired, key)
             {
-                steps.creates.push(Creation::new(key.clone(), create, render::drop_routine(function)));
+                let kept = KeptObject::Routine(function);
+                steps.creates.push(Creation::new(
+                    key.clone(),
+                    kept_create(kept, &create),
+                    kept_drop(kept, &render::drop_routine(function)),
+                ));
                 continue;
             }
             let Some(view) = self.desired.views.iter().find(|view| view_key(view) == *key) else { continue };
@@ -2221,7 +2879,17 @@ impl Differ<'_> {
                 if view.materialized {
                     created_empty.insert(key.clone());
                 }
-                steps.creates.push(Creation::new(key.clone(), create_empty_view_with_parts(view), drop_view(view)));
+                let create = create_empty_view_with_parts(view);
+                if existed {
+                    let kept = KeptObject::view(view);
+                    steps.creates.push(Creation::new(
+                        key.clone(),
+                        kept_create(kept, &create),
+                        kept_drop(kept, &drop_view(view)),
+                    ));
+                } else {
+                    steps.creates.push(Creation::new(key.clone(), create, drop_view(view)));
+                }
             } else if let Some(current) = self.current.views.iter().find(|current| view_key(current) == *key) {
                 // Kept: only its indexes, replica identity and triggers may
                 // change (whether it holds rows is data, which a migration
@@ -2372,6 +3040,8 @@ struct EnumDependents<'schema> {
     indexes: Vec<&'schema NamedStatement>,
     /// Columns of another type whose default mentions the enum.
     defaults: Vec<&'schema Column>,
+    /// Generated columns whose expression is set aside (PostgreSQL 17+).
+    generated: Vec<&'schema Column>,
 }
 
 impl EnumDependents<'_> {
@@ -2381,54 +3051,111 @@ impl EnumDependents<'_> {
             && self.constraints.is_empty()
             && self.indexes.is_empty()
             && self.defaults.is_empty()
+            && self.generated.is_empty()
     }
 }
 
 /// SQL turning enum `name` into one with `labels`, in `schema` (the schema
 /// the database has, apart from the enum's labels, less what `later`
 /// files of the migration add): what uses the type in a way that blocks
-/// changing a column's type is dropped, the columns move to a new type
-/// through text, the old type is dropped, and what was dropped is created
-/// again. Rows holding a label `labels` lacks make it fail. An error says
-/// why it cannot be generated.
-fn recreate_enum(
-    schema: &DatabaseSchema,
-    name: &QualifiedName,
-    labels: &[String],
-    later: Option<&LaterFiles<'_>>,
-) -> Result<String, String> {
-    let key = format!("enum {name}");
+/// changing a column's type is dropped, the old type and the domains and
+/// composite types built on it (directly or through each other) are
+/// renamed, created again from their definitions (which then name the new
+/// types), the columns move to the new types through text, the old types
+/// are dropped, and what was dropped is created again. Rows holding a label
+/// `labels` lacks make it fail. An error says why it cannot be generated.
+fn recreate_type(change: &TypeChange<'_>) -> Result<EnumRebuild, String> {
+    let TypeChange {
+        schema,
+        key,
+        name,
+        create: root_create,
+        after_columns: root_after_columns,
+        later,
+        server_major_version,
+        allow_table_rewrite,
+        shapes,
+    } = *change;
+    let mut after_columns: Vec<String> = root_after_columns.to_vec();
+    let key = key.to_owned();
+    let root_keyword = if key.starts_with("domain ") { "DOMAIN" } else { "TYPE" };
+    // The domains and composite types built on the enum, directly or
+    // through each other, in creation order: rebuilt with it.
+    let order = render::creation_keys(schema);
+    let mut changing: BTreeSet<String> = BTreeSet::from([key.clone()]);
+    loop {
+        let before = changing.len();
+        for domain in &schema.domains {
+            if domain.depends_on.iter().any(|need| changing.contains(need)) {
+                changing.insert(format!("domain {}", domain.name));
+            }
+        }
+        for composite in &schema.composite_types {
+            if composite.depends_on.iter().any(|need| changing.contains(need)) {
+                changing.insert(format!("type {}", composite.name));
+            }
+        }
+        if changing.len() == before {
+            break;
+        }
+    }
+    let derived: Vec<(String, QualifiedName)> = order
+        .iter()
+        .filter(|object| *object != &key && changing.contains(*object))
+        .filter_map(|object| {
+            let name = schema
+                .domains
+                .iter()
+                .map(|domain| (format!("domain {}", domain.name), &domain.name))
+                .chain(
+                    schema
+                        .composite_types
+                        .iter()
+                        .map(|composite| (format!("type {}", composite.name), &composite.name)),
+                )
+                .find(|(other, _)| other == object)
+                .map(|(_, name)| name.clone())?;
+            Some((object.clone(), name))
+        })
+        .collect();
     let mut users: Vec<String> = Vec::new();
-    users.extend(
-        schema.domains.iter().filter(|item| item.depends_on.contains(&key)).map(|item| format!("domain {}", item.name)),
-    );
-    users.extend(
-        schema
-            .composite_types
-            .iter()
-            .filter(|item| item.depends_on.contains(&key))
-            .map(|item| format!("type {}", item.name)),
-    );
-    users.extend(
-        schema
-            .functions
-            .iter()
-            .filter(|item| item.depends_on.contains(&key))
-            .map(|item| format!("function {}", item.signature())),
-    );
-    let type_sql = name.sql();
-    // As the server printed it: an older one does not quote a name that
+    let names: Vec<&QualifiedName> = std::iter::once(name).chain(derived.iter().map(|(_, name)| name)).collect();
+    // `ALTER DOMAIN` or `ALTER TYPE`, `DROP DOMAIN` or `DROP TYPE`, as `names`.
+    let kinds: Vec<&str> = std::iter::once(root_keyword)
+        .chain(derived.iter().map(|(object, _)| if object.starts_with("domain ") { "DOMAIN" } else { "TYPE" }))
+        .collect();
+    // As the server prints a type: an older one does not quote a name that
     // became a keyword later.
-    let printed = format!(
-        "{}.{}",
-        quote::identifier_ignoring_keywords(&name.schema),
-        quote::identifier_ignoring_keywords(&name.name)
-    );
+    let spellings_of = |name: &QualifiedName| -> [String; 2] {
+        [
+            name.sql(),
+            format!(
+                "{}.{}",
+                quote::identifier_ignoring_keywords(&name.schema),
+                quote::identifier_ignoring_keywords(&name.name)
+            ),
+        ]
+    };
+    let spellings: BTreeSet<String> = names.iter().flat_map(|name| spellings_of(name)).collect();
     let uses_type = |column: &Column| {
         let element = column.data_type.strip_suffix("[]").unwrap_or(&column.data_type);
-        element == type_sql || element == printed
+        spellings.contains(element)
     };
-    let mentions = |definition: &str| mentions(definition, &name.name);
+    let mentions = |definition: &str| names.iter().any(|name| mentions(definition, &name.name));
+    // A column's value converted to its new type (the old one renamed
+    // aside): through the casts of a composite type's rebuild, else
+    // through text.
+    let moved_value = |column: &Column| -> String {
+        let name = quote::identifier(&column.name);
+        if !uses_type(column) {
+            name
+        } else if shapes.is_some() {
+            format!("{name}::{}", column.data_type)
+        } else {
+            let text = if column.data_type.ends_with("[]") { "text[]" } else { "text" };
+            format!("{name}::{text}::{}", column.data_type)
+        }
+    };
     let enum_columns = |table: &Table| -> BTreeSet<String> {
         table.columns.iter().filter(|column| uses_type(column)).map(|column| column.name.clone()).collect()
     };
@@ -2452,63 +3179,204 @@ fn recreate_enum(
     let added_later_constraint = |table: &Table, constraint: &super::Constraint| {
         later.is_some_and(|later| later.adds_constraint(table, constraint))
     };
-    // Tables with a column of the type: a policy elsewhere may read them in
+    // Tables with a column of the types: a policy elsewhere may read them in
     // a subquery, and a function body may depend on them.
-    let enum_tables: Vec<&Table> = schema.tables.iter().filter(|table| table.columns.iter().any(&uses_type)).collect();
-    let reads_enum_table = |expression: &str| {
-        mentions(expression) || enum_tables.iter().any(|table| self::mentions(expression, &table.name.name))
-    };
-    users.extend(
-        schema
-            .functions
-            .iter()
-            .filter(|function| {
-                enum_tables.iter().any(|table| function.depends_on.contains(&format!("table {}", table.name)))
+    // A partition's columns are its root table's (the model lists them on
+    // the root only), and `ALTER COLUMN ... TYPE` on the root changes them.
+    let changing_columns = |table: &Table| -> Vec<String> {
+        root_table(schema, table)
+            .map(|root| {
+                root.columns.iter().filter(|column| uses_type(column)).map(|column| column.name.clone()).collect()
             })
-            .map(|function| format!("function {}", function.signature())),
-    );
+            .unwrap_or_default()
+    };
+    let enum_tables: Vec<&Table> = schema.tables.iter().filter(|table| !changing_columns(table).is_empty()).collect();
+    // Views and routines dropped and created again: those on the types or
+    // on those tables (a `BEGIN ATOMIC` body reading them), and those on
+    // them (views on views, routines calling routines or reading views).
+    let starts: BTreeSet<String> =
+        enum_tables.iter().map(|table| format!("table {}", table.name)).chain(changing.iter().cloned()).collect();
+    let reach = |starts: &BTreeSet<String>| -> BTreeSet<String> { reach_views_and_routines(schema, starts, &mentions) };
+    let rebuilt = reach(&starts);
+    let needs_rebuilt = |needs: &[String]| needs.iter().any(|need| rebuilt.contains(need));
+    // Tables PostgreSQL cannot change in place: a partition key using the
+    // types (or calling a rebuilt routine), a generated column before
+    // PostgreSQL 17 or of a domain. Their partition trees are rewritten
+    // when that is allowed, else left to a person.
+    let mut rewritten_roots: BTreeSet<QualifiedName> = BTreeSet::new();
+    for table in &schema.tables {
+        let mut reasons: Vec<String> = Vec::new();
+        let has_column = !changing_columns(table).is_empty();
+        for column in &table.columns {
+            let calls = needs_rebuilt(render::needs_of(&table.defaults_depend_on, &column.name));
+            let Some(generated) = &column.generated else { continue };
+            if !(has_column || mentions(&generated.expression) || calls) {
+                continue;
+            }
+            let element = column.data_type.strip_suffix("[]").unwrap_or(&column.data_type);
+            let of_domain = derived
+                .iter()
+                .any(|(object, name)| object.starts_with("domain ") && spellings_of(name).iter().any(|s| s == element));
+            if server_major_version < 17 || of_domain {
+                reasons.push(format!(
+                    "generated column {}.{} (its expression can be set aside from PostgreSQL 17 on, not for a domain)",
+                    table.name,
+                    quote::identifier(&column.name)
+                ));
+            }
+        }
+        // `ALTER COLUMN ... TYPE` on a partitioned table reaches its
+        // partitions; PostgreSQL refuses it for a column of the key.
+        if let Some(partition_key) = &table.partition_key
+            && (mentions(partition_key)
+                || needs_rebuilt(&table.own_depends_on)
+                || changing_columns(table)
+                    .iter()
+                    .any(|column| self::mentions(partition_key, &quote::identifier(column))))
+        {
+            reasons.push(format!(
+                "the partition key of {} (PostgreSQL cannot change the type of a partition key column)",
+                table.name
+            ));
+        }
+        if reasons.is_empty() {
+            continue;
+        }
+        match root_table(schema, table).filter(|_| allow_table_rewrite) {
+            Some(root) => {
+                rewritten_roots.insert(root.name.clone());
+            }
+            None => users.extend(reasons),
+        }
+    }
+    // A rewritten table (and its partitions) is dropped: what reads it is
+    // rebuilt too.
+    let rewritten: Vec<&Table> = schema
+        .tables
+        .iter()
+        .filter(|table| root_table(schema, table).is_some_and(|root| rewritten_roots.contains(&root.name)))
+        .collect();
+    let rewritten_keys: BTreeSet<String> = rewritten.iter().map(|table| format!("table {}", table.name)).collect();
+    let rebuilt =
+        if rewritten.is_empty() { rebuilt } else { reach(&starts.iter().chain(&rewritten_keys).cloned().collect()) };
+    let reads_enum_table = |expression: &str| {
+        mentions(expression)
+            || enum_tables.iter().chain(&rewritten).any(|table| self::mentions(expression, &table.name.name))
+    };
+    let rebuilt_views: Vec<&View> = schema.views.iter().filter(|view| rebuilt.contains(&view_key(view))).collect();
+    let rebuilt_functions: Vec<&super::Function> = schema
+        .functions
+        .iter()
+        .filter(|function| rebuilt.contains(&format!("function {}", function.signature())))
+        .collect();
+    // The rebuilt routines and views a definition names (by name, as an
+    // index, trigger or policy keeps no per-part needs): what it needs.
+    let named_rebuilt = |definition: &str| -> Vec<String> {
+        rebuilt_functions
+            .iter()
+            .filter(|function| self::mentions(definition, &function.name.name))
+            .map(|function| format!("function {}", function.signature()))
+            .chain(
+                rebuilt_views
+                    .iter()
+                    .filter(|view| self::mentions(definition, &view.name.name))
+                    .map(|view| view_key(view)),
+            )
+            .collect()
+    };
+    let needs_rebuilt = |needs: &[String]| needs.iter().any(|need| rebuilt.contains(need));
+    // A domain whose check or default calls a rebuilt routine: those are
+    // dropped and added again around it (rebuild items, below), unless the
+    // domain is rebuilt itself (created before the routines) or an array
+    // or composite type holds it (PostgreSQL refuses to add the check).
+    let mut domain_parts: Vec<(&Domain, Option<&super::DomainConstraint>)> = Vec::new();
+    for domain in &schema.domains {
+        let key = format!("domain {}", domain.name);
+        let calling: Vec<&super::DomainConstraint> = domain
+            .constraints
+            .iter()
+            .filter(|constraint| needs_rebuilt(render::needs_of(&domain.constraints_depend_on, &constraint.name)))
+            .collect();
+        let default_calls = domain.default.is_some() && needs_rebuilt(&domain.default_depends_on);
+        if calling.is_empty() && !default_calls {
+            continue;
+        }
+        // (One rebuilt itself is created without them, before the routines.)
+        if !calling.is_empty() && held_in_containers(schema, &key) {
+            users.push(format!("domain {} (a check or its default calls a routine the rebuild drops)", domain.name));
+            continue;
+        }
+        domain_parts.extend(calling.into_iter().map(|constraint| (domain, Some(constraint))));
+        if default_calls {
+            domain_parts.push((domain, None));
+        }
+    }
     let mut tables: Vec<(&Table, EnumDependents<'_>)> = Vec::new();
     for table in &schema.tables {
-        let has_column = table.columns.iter().any(&uses_type);
+        // A rewritten table comes back whole.
+        if rewritten_keys.contains(&format!("table {}", table.name)) {
+            continue;
+        }
+        let has_column = !changing_columns(table).is_empty();
         let mut dependents = EnumDependents::default();
         for policy in &table.policies {
-            let expressions = policy.using.iter().chain(&policy.with_check);
-            if has_column || expressions.into_iter().any(|expression| reads_enum_table(expression)) {
+            let expressions: Vec<&String> = policy.using.iter().chain(&policy.with_check).collect();
+            if has_column
+                || expressions
+                    .iter()
+                    .any(|expression| reads_enum_table(expression) || !named_rebuilt(expression).is_empty())
+            {
                 dependents.policies.push(policy);
             }
         }
-        dependents.triggers.extend(table.triggers.iter().filter(|trigger| has_column || mentions(&trigger.definition)));
-        // On a table with a column of the type, a check, exclusion
+        dependents.triggers.extend(table.triggers.iter().filter(|trigger| {
+            has_column || mentions(&trigger.definition) || !named_rebuilt(&trigger.definition).is_empty()
+        }));
+        // On a table with a column of the types, a check, exclusion
         // constraint or index may compare its columns without naming the
-        // type; PostgreSQL then cannot re-parse it while they change type.
+        // types; PostgreSQL then cannot re-parse it while they change type.
         dependents.constraints.extend(table.constraints.iter().filter(|constraint| {
+            let calls = needs_rebuilt(render::needs_of(&table.constraints_depend_on, &constraint.name));
             let blocks = match constraint.kind {
-                ConstraintKind::Check | ConstraintKind::Exclusion => has_column || mentions(&constraint.definition),
+                ConstraintKind::Check | ConstraintKind::Exclusion => {
+                    has_column || mentions(&constraint.definition) || calls
+                }
                 ConstraintKind::ForeignKey => joins_enum_columns(table, constraint),
-                _ => false,
+                _ => calls,
             };
             blocks && !added_later_constraint(table, constraint)
         }));
-        dependents.indexes.extend(
-            table
-                .indexes
-                .iter()
-                .filter(|index| (has_column || mentions(&index.definition)) && !added_later_index(table, index)),
-        );
+        dependents.indexes.extend(table.indexes.iter().filter(|index| {
+            (has_column || mentions(&index.definition) || !named_rebuilt(&index.definition).is_empty())
+                && !added_later_index(table, index)
+        }));
         for column in &table.columns {
+            let calls = needs_rebuilt(render::needs_of(&table.defaults_depend_on, &column.name));
             // A generated column cannot stay while a column it reads (on
-            // its own table) changes type, nor name the old type.
-            if column.generated.as_ref().is_some_and(|generated| has_column || mentions(&generated.expression)) {
-                users.push(format!("generated column {}.{}", table.name, quote::identifier(&column.name)));
-            } else if !uses_type(column) && column.default.as_deref().is_some_and(&mentions) {
+            // its own table) changes type, nor name the old type, nor call
+            // a routine that is dropped: from PostgreSQL 17 on its
+            // expression is set aside meanwhile (a column of a domain needs
+            // a cast PostgreSQL ignores for domains).
+            // (One that cannot was found above.)
+            if column.generated.as_ref().is_some_and(|generated| has_column || mentions(&generated.expression) || calls)
+            {
+                dependents.generated.push(column);
+            } else if calls || (!uses_type(column) && column.default.as_deref().is_some_and(&mentions)) {
+                // (A column of the types otherwise has its default dropped
+                // and set again around its move.)
                 dependents.defaults.push(column);
             }
         }
         if has_column || !dependents.is_empty() {
-            if table.partition_key.is_some() || table.partition_of.is_some() {
-                users.push(format!("partitioned table {}", table.name));
-            }
             tables.push((table, dependents));
+        }
+    }
+    // PostgreSQL refuses to change a column type of a table whose row type
+    // a column elsewhere uses (and a rewrite could not drop it either).
+    for (table, _) in tables.iter().filter(|(table, _)| !changing_columns(table).is_empty()) {
+        let users_of_row = row_type_users(schema, &table.name);
+        if !users_of_row.is_empty() {
+            users.push(format!("table {} (its row type is the type of {})", table.name, users_of_row.join(", ")));
         }
     }
     if !users.is_empty() {
@@ -2565,136 +3433,1170 @@ fn recreate_enum(
             }
         }
     }
-    // Views on those tables or the type, and views on them.
-    let mut views: BTreeSet<String> = BTreeSet::new();
-    let starts: BTreeSet<String> = tables
-        .iter()
-        .filter(|(table, _)| table.columns.iter().any(&uses_type))
-        .map(|(table, _)| format!("table {}", table.name))
-        .chain([key])
-        .collect();
-    loop {
-        let before = views.len();
-        for view in &schema.views {
-            if view.depends_on.iter().any(|dependency| starts.contains(dependency) || views.contains(dependency)) {
-                views.insert(view_key(view));
-            }
-        }
-        if views.len() == before {
-            break;
+    // What is dropped and created again, each with what it needs among
+    // them: dropped in reverse dependency order, created in dependency
+    // order (a check calling a routine, a routine needing a constraint, a
+    // policy reading a view).
+    let mut items: Vec<RebuildItem> = Vec::new();
+    for object in order.iter().filter(|object| rebuilt.contains(*object)) {
+        if let Some(view) = rebuilt_views.iter().find(|view| view_key(view) == *object) {
+            items.push(RebuildItem {
+                key: object.clone(),
+                needs: view.depends_on.clone(),
+                drop: kept_drop(KeptObject::view(view), &drop_view(view)),
+                create: kept_create(KeptObject::view(view), &create_empty_view_with_parts(view)),
+            });
+        } else if let Some(function) =
+            rebuilt_functions.iter().find(|function| format!("function {}", function.signature()) == *object)
+        {
+            let Some(create) = render::create_statement(schema, object) else {
+                return Err(format!("{object} cannot be created again; rebuild it by hand"));
+            };
+            items.push(RebuildItem {
+                key: object.clone(),
+                needs: function.depends_on.clone(),
+                drop: kept_drop(KeptObject::Routine(function), &render::drop_routine(function)),
+                create: kept_create(KeptObject::Routine(function), &create),
+            });
         }
     }
-    let order = render::creation_keys(schema);
-    let view_of = |key: &String| schema.views.iter().find(|view| view_key(view) == *key);
-    let mut sql: Vec<String> = Vec::new();
-    for view in order.iter().rev().filter(|key| views.contains(*key)).filter_map(view_of) {
-        sql.push(drop_view(view));
+    let part_items_start = items.len();
+    for (domain, constraint) in &domain_parts {
+        let name = domain.name.sql();
+        match constraint {
+            Some(constraint) => items.push(RebuildItem {
+                key: format!("domain constraint {}.{}", domain.name, quote::identifier(&constraint.name)),
+                needs: render::needs_of(&domain.constraints_depend_on, &constraint.name).to_vec(),
+                drop: format!("ALTER DOMAIN {name} DROP CONSTRAINT {};", quote::identifier(&constraint.name)),
+                create: format!(
+                    "ALTER DOMAIN {name} ADD CONSTRAINT {} {};",
+                    quote::identifier(&constraint.name),
+                    constraint.definition
+                ),
+            }),
+            None => {
+                if let Some(default) = &domain.default {
+                    items.push(RebuildItem {
+                        key: format!("domain default {}", domain.name),
+                        needs: domain.default_depends_on.clone(),
+                        drop: format!("ALTER DOMAIN {name} DROP DEFAULT;"),
+                        create: format!("ALTER DOMAIN {name} SET DEFAULT {default};"),
+                    });
+                }
+            }
+        }
     }
     for (table, dependents) in &tables {
         let relation = table.name.sql();
-        for policy in &dependents.policies {
-            sql.push(format!("DROP POLICY {} ON {relation};", quote::identifier(&policy.name)));
+        for column in &dependents.defaults {
+            if let Some(default) = &column.default {
+                let alter = format!("ALTER TABLE {relation} ALTER COLUMN {}", quote::identifier(&column.name));
+                items.push(RebuildItem {
+                    key: format!("column default {}.{}", table.name, quote::identifier(&column.name)),
+                    needs: render::needs_of(&table.defaults_depend_on, &column.name).to_vec(),
+                    drop: format!("{alter} DROP DEFAULT;"),
+                    create: format!("{alter} SET DEFAULT {default};"),
+                });
+            }
         }
-        for trigger in &dependents.triggers {
-            sql.push(format!("DROP TRIGGER {} ON {relation};", quote::identifier(&trigger.name)));
+        for column in &dependents.generated {
+            if let Some(generated) = &column.generated {
+                let alter = format!("ALTER TABLE {relation} ALTER COLUMN {}", quote::identifier(&column.name));
+                items.push(RebuildItem {
+                    key: format!("generated column {}.{}", table.name, quote::identifier(&column.name)),
+                    needs: render::needs_of(&table.defaults_depend_on, &column.name).to_vec(),
+                    drop: format!("{alter} SET EXPRESSION AS (NULL::{});", column.data_type),
+                    create: format!("{alter} SET EXPRESSION AS ({});", generated.expression),
+                });
+            }
+        }
+        for index in &dependents.indexes {
+            // `ON ONLY` would leave a partitioned table's index invalid.
+            let mut create = create_index(table.partition_key.as_ref().map(|_| &table.name), &index.definition);
+            // Dropping the index the replica identity uses leaves the table
+            // without one (PostgreSQL keeps no name): set it again.
+            if let Some(identity @ super::ReplicaIdentity::Index { name }) = &table.replica_identity
+                && &index.name == name
+            {
+                create.push('\n');
+                create.push_str(&render::set_replica_identity(&table.name, Some(identity)));
+            }
+            let comment = KeptComment { keyword: "INDEX", table: &table.name, name: &index.name };
+            items.push(RebuildItem {
+                key: format!("index {}", QualifiedName::new(table.name.schema.clone(), &index.name)),
+                needs: named_rebuilt(&index.definition),
+                drop: comment_kept_drop(
+                    comment,
+                    &format!("DROP INDEX {};", QualifiedName::new(table.name.schema.clone(), &index.name).sql()),
+                ),
+                create: comment_kept_create(comment, &create),
+            });
         }
     }
-    // Foreign keys first: one may reference a constraint's index below.
-    let foreign_keys_first = |constraint: &&&super::Constraint| constraint.kind == ConstraintKind::ForeignKey;
-    for keys in [true, false] {
+    // Foreign keys after the other constraints and the indexes (one may
+    // reference a key they make).
+    let keys: Vec<String> = items.iter().skip(part_items_start).map(|item| item.key.clone()).collect();
+    for foreign_keys in [false, true] {
         for (table, dependents) in &tables {
-            for constraint in dependents.constraints.iter().filter(|constraint| foreign_keys_first(constraint) == keys)
+            for constraint in dependents
+                .constraints
+                .iter()
+                .filter(|constraint| (constraint.kind == ConstraintKind::ForeignKey) == foreign_keys)
             {
-                sql.push(format!(
-                    "ALTER TABLE {} DROP CONSTRAINT {};",
-                    table.name.sql(),
-                    quote::identifier(&constraint.name)
-                ));
+                let mut needs = render::needs_of(&table.constraints_depend_on, &constraint.name).to_vec();
+                if foreign_keys {
+                    needs.extend(keys.iter().cloned());
+                    needs.extend(tables.iter().flat_map(|(other, others)| {
+                        others.constraints.iter().filter(|other| other.kind != ConstraintKind::ForeignKey).map(
+                            move |other_constraint| {
+                                format!("constraint {}.{}", other.name, quote::identifier(&other_constraint.name))
+                            },
+                        )
+                    }));
+                }
+                let comment = KeptComment { keyword: "CONSTRAINT", table: &table.name, name: &constraint.name };
+                items.push(RebuildItem {
+                    key: format!("constraint {}.{}", table.name, quote::identifier(&constraint.name)),
+                    needs,
+                    drop: comment_kept_drop(
+                        comment,
+                        &format!(
+                            "ALTER TABLE {} DROP CONSTRAINT {};",
+                            table.name.sql(),
+                            quote::identifier(&constraint.name)
+                        ),
+                    ),
+                    create: comment_kept_create(
+                        comment,
+                        &foreign_key_checked(&[schema], constraint, &add_constraint(table, constraint)),
+                    ),
+                });
             }
         }
     }
     for (table, dependents) in &tables {
-        for index in &dependents.indexes {
-            sql.push(format!("DROP INDEX {};", QualifiedName::new(table.name.schema.clone(), &index.name).sql()));
+        let relation = table.name.sql();
+        for trigger in &dependents.triggers {
+            let comment = KeptComment { keyword: "TRIGGER", table: &table.name, name: &trigger.name };
+            items.push(RebuildItem {
+                key: format!("trigger {}.{}", table.name, quote::identifier(&trigger.name)),
+                needs: named_rebuilt(&trigger.definition),
+                drop: comment_kept_drop(
+                    comment,
+                    &format!("DROP TRIGGER {} ON {relation};", quote::identifier(&trigger.name)),
+                ),
+                create: comment_kept_create(comment, &create_trigger(&table.name, trigger)),
+            });
         }
-        for column in &dependents.defaults {
-            sql.push(format!(
-                "ALTER TABLE {} ALTER COLUMN {} DROP DEFAULT;",
-                table.name.sql(),
-                quote::identifier(&column.name)
-            ));
+        for policy in &dependents.policies {
+            let comment = KeptComment { keyword: "POLICY", table: &table.name, name: &policy.name };
+            items.push(RebuildItem {
+                key: format!("policy {}.{}", table.name, quote::identifier(&policy.name)),
+                needs: policy.using.iter().chain(&policy.with_check).flat_map(|text| named_rebuilt(text)).collect(),
+                drop: comment_kept_drop(
+                    comment,
+                    &format!("DROP POLICY {} ON {relation};", quote::identifier(&policy.name)),
+                ),
+                create: comment_kept_create(comment, &create_policy(table, policy)),
+            });
         }
     }
-    let old = free_type_name(schema, name);
-    sql.push(format!("ALTER TYPE {type_sql} RENAME TO {};", quote::identifier(&old)));
-    let listed: Vec<String> = labels.iter().map(|label| quote::literal(label)).collect();
-    sql.push(format!("CREATE TYPE {type_sql} AS ENUM ({});", listed.join(", ")));
-    for (table, _) in &tables {
+    // Rewritten tables: each partition tree one item, its foreign keys (and
+    // those referencing it) items of their own, added once both ends exist.
+    let mut reserved: BTreeSet<QualifiedName> = BTreeSet::new();
+    for root in schema.tables.iter().filter(|table| rewritten_roots.contains(&table.name)) {
+        let tree: Vec<&Table> = order
+            .iter()
+            .filter_map(|object| rewritten.iter().find(|table| format!("table {}", table.name) == *object))
+            .filter(|table| root_table(schema, table).is_some_and(|other| other.name == root.name))
+            .copied()
+            .collect();
+        let tree_keys: BTreeSet<String> = tree.iter().map(|table| format!("table {}", table.name)).collect();
+        let needs: Vec<String> = tree
+            .iter()
+            .flat_map(|table| table.depends_on.iter().chain(&table.parts_depend_on))
+            .filter(|need| !tree_keys.contains(*need))
+            .cloned()
+            .collect();
+        let rewrite = rewrite_table(schema, &tree, &mut reserved, &moved_value);
+        items.push(RebuildItem {
+            key: format!("table {}", root.name),
+            needs,
+            drop: rewrite.drop,
+            create: rewrite.create,
+        });
+        for table in &tree {
+            for constraint in
+                table.constraints.iter().filter(|constraint| constraint.kind == ConstraintKind::ForeignKey)
+            {
+                let mut needs = vec![format!("table {}", root.name)];
+                needs.extend(foreign_key(&constraint.definition).map(|key| format!("table {}", key.table)));
+                needs.extend(items.iter().skip(part_items_start).map(|item| item.key.clone()));
+                // Dropped first: the old table's key may hold on to an index
+                // the rebuild drops.
+                let comment = KeptComment { keyword: "CONSTRAINT", table: &table.name, name: &constraint.name };
+                items.push(RebuildItem {
+                    key: format!("constraint {}.{}", table.name, quote::identifier(&constraint.name)),
+                    needs,
+                    drop: comment_kept_drop(
+                        comment,
+                        &format!(
+                            "ALTER TABLE {} DROP CONSTRAINT {};",
+                            table.name.sql(),
+                            quote::identifier(&constraint.name)
+                        ),
+                    ),
+                    create: comment_kept_create(
+                        comment,
+                        &foreign_key_checked(&[schema], constraint, &add_constraint(table, constraint)),
+                    ),
+                });
+            }
+        }
+    }
+    // Foreign keys of other tables referencing a rewritten one.
+    for table in schema.tables.iter().filter(|table| !rewritten_keys.contains(&format!("table {}", table.name))) {
+        for constraint in table.constraints.iter().filter(|constraint| constraint.kind == ConstraintKind::ForeignKey) {
+            let Some(key) = foreign_key(&constraint.definition) else { continue };
+            let Some(referenced) = rewritten.iter().find(|rewritten| rewritten.name == key.table) else { continue };
+            let Some(root) = root_table(schema, referenced) else { continue };
+            let comment = KeptComment { keyword: "CONSTRAINT", table: &table.name, name: &constraint.name };
+            items.push(RebuildItem {
+                key: format!("constraint {}.{}", table.name, quote::identifier(&constraint.name)),
+                needs: vec![format!("table {}", root.name)],
+                drop: comment_kept_drop(
+                    comment,
+                    &format!(
+                        "ALTER TABLE {} DROP CONSTRAINT {};",
+                        table.name.sql(),
+                        quote::identifier(&constraint.name)
+                    ),
+                ),
+                create: comment_kept_create(
+                    comment,
+                    &foreign_key_checked(&[schema], constraint, &add_constraint(table, constraint)),
+                ),
+            });
+        }
+    }
+    // An object listed twice (a foreign key both rekeyed and referencing a
+    // rewritten table) is dropped and created once, as listed last (after
+    // the rewritten table).
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    items.reverse();
+    items.retain(|item| seen.insert(item.key.clone()));
+    items.reverse();
+    let items = in_dependency_order(items);
+    let mut sql: Vec<String> =
+        items.iter().rev().map(|item| item.drop.clone()).filter(|drop| !drop.is_empty()).collect();
+    // The old types step aside; the new ones take their names, so their
+    // definitions (naming each other) name the new ones.
+    let mut old_names: Vec<QualifiedName> = Vec::new();
+    for (renamed, kind) in names.iter().zip(&kinds) {
+        sql.push(KeptObject::Type { name: renamed, keyword: kind }.save());
+        let old = free_type_name(schema, renamed, &reserved);
+        let old_name = QualifiedName::new(renamed.schema.clone(), &old);
+        sql.push(format!("ALTER {kind} {} RENAME TO {};", renamed.sql(), quote::identifier(&old)));
+        reserved.insert(old_name.clone());
+        old_names.push(old_name);
+    }
+    sql.push(kept_create(KeptObject::Type { name, keyword: root_keyword }, root_create));
+    for (object, derived_name) in &derived {
+        let Some(mut create) = render::create_statement(schema, object) else {
+            return Err(format!("{object} cannot be created again; rebuild it by hand"));
+        };
+        // Without the check and default calling rebuilt routines, which
+        // are added once those exist.
+        let parts: Vec<&Option<&super::DomainConstraint>> = domain_parts
+            .iter()
+            .filter(|(domain, _)| format!("domain {}", domain.name) == *object)
+            .map(|(_, part)| part)
+            .collect();
+        if let Some(domain) = schema.domains.iter().find(|domain| format!("domain {}", domain.name) == *object) {
+            let calling: Vec<&str> =
+                parts.iter().filter_map(|part| part.map(|calling| calling.name.as_str())).collect();
+            let mut created = domain.clone();
+            if parts.iter().any(|part| part.is_none()) {
+                created.default = None;
+            }
+            let (domain_create, later) = domain_without_unvalidated(&created, &calling);
+            create = domain_create;
+            after_columns.extend(later);
+        }
+        if !render::parts_added_later(schema, object).is_empty() {
+            return Err(format!("{object} is in a dependency cycle; rebuild it by hand"));
+        }
+        let keyword = if object.starts_with("domain ") { "DOMAIN" } else { "TYPE" };
+        sql.push(kept_create(KeptObject::Type { name: derived_name, keyword }, &create));
+    }
+    // A composite type's values convert attribute by attribute, by name,
+    // through a cast from each old composite type to its new one (arrays,
+    // domains over them and the composite types holding them follow it);
+    // other values through text.
+    let mut conversions: Vec<Conversion> = Vec::new();
+    if let Some(shapes) = shapes {
+        for (index, ((new, old), kind)) in names.iter().zip(&old_names).zip(&kinds).enumerate() {
+            if *kind != "TYPE" {
+                continue;
+            }
+            let attributes = if index == 0 {
+                shapes.clone()
+            } else {
+                let Some(composite) = schema.composite_types.iter().find(|composite| &composite.name == *new) else {
+                    continue;
+                };
+                CompositeShapes { before: composite.attributes.clone(), after: composite.attributes.clone() }
+            };
+            let conversion = conversion_cast(index, old, new, &attributes);
+            sql.push(conversion.create.clone());
+            conversions.push(conversion);
+        }
+    }
+    // A generated column of the types cannot move `USING` an expression:
+    // an assignment cast through text from each old type lets PostgreSQL
+    // convert it; its expression (set aside already) then names the new
+    // type, and the casts go before the old types.
+    let generated_of_types: Vec<(&Table, &Column)> = tables
+        .iter()
+        .flat_map(|(table, _)| {
+            table
+                .columns
+                .iter()
+                .filter(|column| column.generated.is_some() && uses_type(column))
+                .map(move |column| (*table, column))
+        })
+        .collect();
+    // (A composite type's conversion is such a cast already.)
+    let casts: Vec<(QualifiedName, &QualifiedName)> = names
+        .iter()
+        .zip(&old_names)
+        .zip(&kinds)
+        .filter(|_| shapes.is_none())
+        .filter(|(_, kind)| **kind == "TYPE")
+        .filter(|((new, _), _)| {
+            generated_of_types.iter().any(|(_, column)| {
+                let element = column.data_type.strip_suffix("[]").unwrap_or(&column.data_type);
+                spellings_of(new).iter().any(|spelling| spelling == element)
+            })
+        })
+        .map(|((new, old), _)| (old.clone(), *new))
+        .collect();
+    for (old, new) in &casts {
+        sql.push(format!("CREATE CAST ({} AS {}) WITH INOUT AS ASSIGNMENT;", old.sql(), new.sql()));
+    }
+    for (table, dependents) in &tables {
         for column in table.columns.iter().filter(|column| uses_type(column)) {
             let alter = format!("ALTER TABLE {} ALTER COLUMN {}", table.name.sql(), quote::identifier(&column.name));
-            let text = if column.data_type.ends_with("[]") { "text[]" } else { "text" };
-            if column.default.is_some() {
+            if column.generated.is_some() {
+                sql.push(format!("{alter} TYPE {};", column.data_type));
+                sql.push(format!("{alter} SET EXPRESSION AS (NULL::{});", column.data_type));
+                continue;
+            }
+            // A default calling a rebuilt routine is a rebuild item.
+            let default = column
+                .default
+                .as_ref()
+                .filter(|_| !dependents.defaults.iter().any(|listed| listed.name == column.name));
+            if default.is_some() {
                 sql.push(format!("{alter} DROP DEFAULT;"));
             }
-            sql.push(format!(
-                "{alter} TYPE {} USING {}::{text}::{};",
-                column.data_type,
-                quote::identifier(&column.name),
-                column.data_type
-            ));
-            if let Some(default) = &column.default {
+            sql.push(format!("{alter} TYPE {} USING {};", column.data_type, moved_value(column)));
+            if let Some(default) = default {
                 sql.push(format!("{alter} SET DEFAULT {default};"));
             }
         }
     }
-    sql.push(format!("DROP TYPE {};", QualifiedName::new(name.schema.clone(), &old).sql()));
-    for (table, dependents) in &tables {
-        for column in &dependents.defaults {
-            if let Some(default) = &column.default {
-                sql.push(format!(
-                    "ALTER TABLE {} ALTER COLUMN {} SET DEFAULT {default};",
-                    table.name.sql(),
-                    quote::identifier(&column.name)
-                ));
+    // Checks added `NOT VALID`, once the columns have moved.
+    sql.extend(after_columns);
+    // What was dropped comes back (a rewritten table copies its rows from
+    // the old one, which still has the old types, then drops it).
+    sql.extend(items.iter().map(|item| item.create.clone()));
+    for (old, new) in &casts {
+        sql.push(format!("DROP CAST ({} AS {});", old.sql(), new.sql()));
+    }
+    sql.extend(conversions.iter().map(|conversion| conversion.drop.clone()));
+    // The old types, those built on others first.
+    for (old_name, kind) in old_names.iter().zip(&kinds).rev() {
+        sql.push(format!("DROP {kind} {};", old_name.sql()));
+    }
+    // Materialized views come back empty and are filled once all are
+    // there, each after those it reads, as at the end of a migration; one
+    // that held no rows stays so.
+    let recreated: BTreeSet<String> =
+        rebuilt_views.iter().filter(|view| view.materialized).map(|view| view_key(view)).collect();
+    let unfilled: BTreeSet<String> = schema
+        .views
+        .iter()
+        .filter(|view| view.materialized && !view.populated)
+        .map(view_key)
+        .filter(|key| !recreated.contains(key))
+        .collect();
+    let refreshes = render::refreshes(schema, &recreated, &unfilled);
+    sql.extend(refreshes.statements);
+    Ok(EnumRebuild { sql: sql.join("\n"), left_empty: refreshes.left_empty, routines: !rebuilt_functions.is_empty() })
+}
+
+/// Created at the start of a file that keeps an object's owner, privileges
+/// and comments ([`KeptObject`]); dropped when the file's transaction ends.
+const KEPT_TABLE: &str = "CREATE TEMPORARY TABLE sqlx_schema_kept (object text, column_name text, owner text, acl \
+                          aclitem[], description text, name text) ON COMMIT DROP;";
+
+/// An object the generated SQL drops and creates again, whose owner,
+/// privileges and comments (not part of the schema model) it keeps at run
+/// time: [`KeptObject::save`] before the drop records them in a temporary
+/// table of the transaction ([`KEPT_TABLE`], created at the start of the
+/// file), [`KeptObject::restore`] after the creation
+/// applies them to the new object (exactly: what it grants by default is
+/// revoked first). Nothing is restored for an object saved by no earlier
+/// statement of the transaction.
+#[derive(Clone, Copy)]
+enum KeptObject<'schema> {
+    /// A table, view or materialized view (`keyword`: `TABLE`, `VIEW`,
+    /// `MATERIALIZED VIEW`), with its columns' privileges and comments.
+    Relation {
+        name: &'schema QualifiedName,
+        keyword: &'static str,
+    },
+    Routine(&'schema super::Function),
+    /// A type or domain (`keyword`: `TYPE`, `DOMAIN`).
+    Type {
+        name: &'schema QualifiedName,
+        keyword: &'static str,
+    },
+}
+
+impl KeptObject<'_> {
+    /// For a table.
+    fn table(table: &Table) -> KeptObject<'_> {
+        KeptObject::Relation { name: &table.name, keyword: "TABLE" }
+    }
+
+    /// For a view or materialized view.
+    fn view(view: &View) -> KeptObject<'_> {
+        KeptObject::Relation { name: &view.name, keyword: if view.materialized { "MATERIALIZED VIEW" } else { "VIEW" } }
+    }
+
+    /// How the temporary table names it.
+    fn key(&self) -> String {
+        match self {
+            KeptObject::Relation { name, .. } => format!("relation {name}"),
+            KeptObject::Routine(function) => format!("routine {}", function.signature()),
+            KeptObject::Type { name, .. } => format!("type {name}"),
+        }
+    }
+
+    /// The object's SQL name (with argument types for a routine), its
+    /// catalog, OID expression, owner, ACL columns and `acldefault` kind.
+    fn catalog(&self) -> (String, &'static str, String, &'static str, &'static str, &'static str) {
+        match self {
+            KeptObject::Relation { name, .. } => (
+                name.sql(),
+                "pg_class",
+                format!("{}::regclass", quote::literal(&name.sql())),
+                "relowner",
+                "relacl",
+                "r",
+            ),
+            KeptObject::Routine(function) => {
+                let signature = format!("{}({})", function.name.sql(), function.argument_types);
+                let oid = format!("{}::regprocedure", quote::literal(&signature));
+                (signature, "pg_proc", oid, "proowner", "proacl", "f")
+            }
+            KeptObject::Type { name, .. } => {
+                (name.sql(), "pg_type", format!("{}::regtype", quote::literal(&name.sql())), "typowner", "typacl", "T")
             }
         }
-        for index in &dependents.indexes {
-            sql.push(create_index(None, &index.definition));
-        }
-        // Dropping the index the replica identity uses leaves the table
-        // without one (PostgreSQL keeps no name): set it again.
-        if let Some(identity @ super::ReplicaIdentity::Index { name }) = &table.replica_identity
-            && dependents.indexes.iter().any(|index| &index.name == name)
-        {
-            sql.push(render::set_replica_identity(&table.name, Some(identity)));
+    }
+
+    /// The keyword of `ALTER ... OWNER TO` and `COMMENT ON`.
+    fn keyword(&self) -> &'static str {
+        match self {
+            KeptObject::Relation { keyword, .. } | KeptObject::Type { keyword, .. } => keyword,
+            KeptObject::Routine(function) => match function.kind {
+                super::RoutineKind::Function => "FUNCTION",
+                super::RoutineKind::Procedure => "PROCEDURE",
+            },
         }
     }
-    for keys in [false, true] {
-        for (table, dependents) in &tables {
-            for constraint in dependents.constraints.iter().filter(|constraint| foreign_keys_first(constraint) == keys)
-            {
-                sql.push(add_constraint(table, constraint));
+
+    /// Records the owner, privileges and comments (before the drop).
+    fn save(&self) -> String {
+        let (_, catalog, oid, owner, acl, _) = self.catalog();
+        let key = quote::literal(&self.key());
+        let mut sql = format!(
+            "DELETE FROM pg_temp.sqlx_schema_kept WHERE object = {key};\n\
+             INSERT INTO pg_temp.sqlx_schema_kept\n\
+             SELECT {key}, NULL, {owner}::regrole::text, {acl}, pg_catalog.obj_description(oid, '{catalog}')\n\
+             FROM pg_catalog.{catalog} WHERE oid = {oid}"
+        );
+        if let KeptObject::Relation { .. } = self {
+            sql.push_str(&format!(
+                "\nUNION ALL\n\
+                 SELECT {key}, attname, NULL, attacl, pg_catalog.col_description(attrelid, attnum)\n\
+                 FROM pg_catalog.pg_attribute WHERE attrelid = {oid} AND attnum > 0 AND NOT attisdropped\n\
+                 AND (attacl IS NOT NULL OR pg_catalog.col_description(attrelid, attnum) IS NOT NULL)"
+            ));
+        }
+        sql.push(';');
+        sql
+    }
+
+    /// Applies what [`KeptObject::save`] recorded to the new object (after
+    /// its creation): its privileges exactly, column privileges and
+    /// comments (of the columns it still has: a rebuilt view may have
+    /// others), and last its owner (grants made by the migration's role
+    /// then pass to that owner, as `ALTER ... OWNER TO` moves them).
+    fn restore(&self) -> String {
+        let (target, catalog, oid, owner, acl, kind) = self.catalog();
+        let key = quote::literal(&self.key());
+        let keyword = self.keyword();
+        let grant_keyword = match self {
+            KeptObject::Relation { .. } => "TABLE",
+            KeptObject::Routine(_) => "ROUTINE",
+            KeptObject::Type { .. } => "TYPE",
+        };
+        let target = quote::literal(&target);
+        let grantee = "CASE WHEN privilege.grantee = 0 THEN 'PUBLIC' ELSE privilege.grantee::regrole::text END";
+        let grantable = "CASE WHEN privilege.is_grantable THEN ' WITH GRANT OPTION' ELSE '' END";
+        format!(
+            "DO $sqlx_schema_kept$\n\
+             DECLARE\n    kept record;\n    privilege record;\n    current_owner oid;\n\
+             BEGIN\n\
+             \x20   IF pg_catalog.to_regclass('pg_temp.sqlx_schema_kept') IS NULL THEN\n\
+             \x20       RETURN;\n\
+             \x20   END IF;\n\
+             \x20   SELECT {owner} INTO current_owner FROM pg_catalog.{catalog} WHERE oid = {oid};\n\
+             \x20   FOR kept IN SELECT * FROM pg_temp.sqlx_schema_kept WHERE object = {key} LOOP\n\
+             \x20       IF kept.column_name IS NULL THEN\n\
+             \x20           IF kept.acl IS DISTINCT FROM (SELECT {acl} FROM pg_catalog.{catalog} WHERE oid = {oid}) THEN\n\
+             \x20               FOR privilege IN SELECT * FROM pg_catalog.aclexplode(coalesce((SELECT {acl} FROM pg_catalog.{catalog} WHERE oid = {oid}), pg_catalog.acldefault('{kind}', current_owner))) LOOP\n\
+             \x20                   EXECUTE format('REVOKE ALL ON {grant_keyword} %s FROM %s', {target}, {grantee});\n\
+             \x20               END LOOP;\n\
+             \x20               FOR privilege IN SELECT * FROM pg_catalog.aclexplode(coalesce(kept.acl, pg_catalog.acldefault('{kind}', kept.owner::regrole))) LOOP\n\
+             \x20                   EXECUTE format('GRANT %s ON {grant_keyword} %s TO %s%s', privilege.privilege_type, {target}, {grantee}, {grantable});\n\
+             \x20               END LOOP;\n\
+             \x20           END IF;\n\
+             \x20           IF kept.description IS NOT NULL THEN\n\
+             \x20               EXECUTE format('COMMENT ON {keyword} %s IS %L', {target}, kept.description);\n\
+             \x20           END IF;\n\
+             \x20           IF kept.owner::regrole <> current_owner THEN\n\
+             \x20               EXECUTE format('ALTER {keyword} %s OWNER TO %s', {target}, kept.owner);\n\
+             \x20           END IF;\n\
+             \x20       ELSIF EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = {oid} AND attname = kept.column_name AND attnum > 0 AND NOT attisdropped) THEN\n\
+             \x20           FOR privilege IN SELECT * FROM pg_catalog.aclexplode(kept.acl) LOOP\n\
+             \x20               EXECUTE format('GRANT %s (%I) ON TABLE %s TO %s%s', privilege.privilege_type, kept.column_name, {target}, {grantee}, {grantable});\n\
+             \x20           END LOOP;\n\
+             \x20           IF kept.description IS NOT NULL THEN\n\
+             \x20               EXECUTE format('COMMENT ON COLUMN %s.%I IS %L', {target}, kept.column_name, kept.description);\n\
+             \x20           END IF;\n\
+             \x20       END IF;\n\
+             \x20   END LOOP;\n\
+             END\n\
+             $sqlx_schema_kept$;"
+        )
+    }
+}
+
+/// A part of a table (a constraint, index, trigger or policy) the
+/// generated SQL drops and creates again, whose comment it keeps as
+/// [`KeptObject`] keeps an object's.
+#[derive(Clone, Copy)]
+struct KeptComment<'schema> {
+    /// `CONSTRAINT`, `INDEX`, `TRIGGER` or `POLICY`.
+    keyword: &'static str,
+    table: &'schema QualifiedName,
+    name: &'schema str,
+}
+
+impl KeptComment<'_> {
+    fn key(&self) -> String {
+        format!("comment {} {}.{}", self.keyword, self.table, quote::identifier(self.name))
+    }
+
+    /// Where the part is, as a catalog and a condition.
+    fn catalog(&self) -> (&'static str, String) {
+        let table = format!("{}::regclass", quote::literal(&self.table.sql()));
+        let name = quote::literal(self.name);
+        match self.keyword {
+            "CONSTRAINT" => ("pg_constraint", format!("conrelid = {table} AND conname = {name}")),
+            "TRIGGER" => ("pg_trigger", format!("tgrelid = {table} AND tgname = {name}")),
+            "POLICY" => ("pg_policy", format!("polrelid = {table} AND polname = {name}")),
+            _ => {
+                let index = QualifiedName::new(self.table.schema.clone(), self.name).sql();
+                ("pg_class", format!("oid = pg_catalog.to_regclass({})", quote::literal(&index)))
             }
         }
     }
-    for (table, dependents) in &tables {
-        for trigger in &dependents.triggers {
-            sql.push(create_trigger(&table.name, trigger));
-        }
-        for policy in &dependents.policies {
-            sql.push(create_policy(table, policy));
+
+    /// Records the comment (before the drop).
+    fn save(&self) -> String {
+        let (catalog, condition) = self.catalog();
+        let key = quote::literal(&self.key());
+        format!(
+            "DELETE FROM pg_temp.sqlx_schema_kept WHERE object = {key};\n\
+             INSERT INTO pg_temp.sqlx_schema_kept (object, description)\n\
+             SELECT {key}, pg_catalog.obj_description(oid, '{catalog}') FROM pg_catalog.{catalog} WHERE {condition};"
+        )
+    }
+
+    /// Sets the recorded comment on the new part (after its creation).
+    fn restore(&self) -> String {
+        let key = quote::literal(&self.key());
+        let target = match self.keyword {
+            "INDEX" => QualifiedName::new(self.table.schema.clone(), self.name).sql(),
+            _ => format!("{} ON {}", quote::identifier(self.name), self.table.sql()),
+        };
+        format!(
+            "DO $sqlx_schema_kept$\n\
+             DECLARE\n    kept record;\n\
+             BEGIN\n\
+             \x20   IF pg_catalog.to_regclass('pg_temp.sqlx_schema_kept') IS NULL THEN\n\
+             \x20       RETURN;\n\
+             \x20   END IF;\n\
+             \x20   FOR kept IN SELECT * FROM pg_temp.sqlx_schema_kept WHERE object = {key} AND description IS NOT NULL LOOP\n\
+             \x20       EXECUTE format('COMMENT ON {} %s IS %L', {}, kept.description);\n\
+             \x20   END LOOP;\n\
+             END\n\
+             $sqlx_schema_kept$;",
+            self.keyword,
+            quote::literal(&target)
+        )
+    }
+}
+
+/// `drop` of a part created again later, after saving its comment.
+fn comment_kept_drop(part: KeptComment<'_>, drop: &str) -> String {
+    format!("{}\n{drop}", part.save())
+}
+
+/// `create` of a part dropped earlier, then its comment.
+fn comment_kept_create(part: KeptComment<'_>, create: &str) -> String {
+    format!("{create}\n{}", part.restore())
+}
+
+/// `sql` adding or validating `constraint`, run with the referenced
+/// table's forced row security lifted when it is a foreign key to a table
+/// that forces it (in one of `schemas`): PostgreSQL checks the rows against
+/// the referenced table as its owner, whom forced row security filters, so
+/// a policy hiding rows from the owner would make the check fail. The
+/// forcing is lifted only if it holds then, and set again right after.
+fn foreign_key_checked(schemas: &[&DatabaseSchema], constraint: &super::Constraint, sql: &str) -> String {
+    let forced = |table: &QualifiedName| {
+        schemas
+            .iter()
+            .filter_map(|schema| schema.table(table))
+            .any(|table| table.row_security.is_some_and(|security| security.forced))
+    };
+    let referenced = (constraint.kind == ConstraintKind::ForeignKey)
+        .then(|| foreign_key(&constraint.definition))
+        .flatten()
+        .map(|key| key.table)
+        .filter(|table| forced(table));
+    let Some(referenced) = referenced else { return sql.to_owned() };
+    let table = referenced.sql();
+    format!(
+        "DO $sqlx_schema_foreign_key$\n\
+         DECLARE\n    forced boolean;\n\
+         BEGIN\n\
+         \x20   SELECT relforcerowsecurity INTO forced FROM pg_catalog.pg_class WHERE oid = {}::regclass;\n\
+         \x20   IF forced THEN\n\
+         \x20       EXECUTE {};\n\
+         \x20   END IF;\n\
+         \x20   EXECUTE {};\n\
+         \x20   IF forced THEN\n\
+         \x20       EXECUTE {};\n\
+         \x20   END IF;\n\
+         END\n\
+         $sqlx_schema_foreign_key$;",
+        quote::literal(&table),
+        quote::literal(&format!("ALTER TABLE {table} NO FORCE ROW LEVEL SECURITY")),
+        quote::literal(sql.trim_end().trim_end_matches(';')),
+        quote::literal(&format!("ALTER TABLE {table} FORCE ROW LEVEL SECURITY"))
+    )
+}
+
+/// `drop` of an object created again later, after saving what it keeps.
+fn kept_drop(object: KeptObject<'_>, drop: &str) -> String {
+    format!("{}\n{drop}", object.save())
+}
+
+/// `create` of an object dropped earlier, then what it kept.
+fn kept_create(object: KeptObject<'_>, create: &str) -> String {
+    format!("{create}\n{}", object.restore())
+}
+
+/// The views and routines (keys) whose needs reach `starts`, directly or
+/// through each other (views on views, routines calling routines or
+/// reading views); a materialized view also by its indexes (`mentions`
+/// tells whether an index names the changing types).
+fn reach_views_and_routines(
+    schema: &DatabaseSchema,
+    starts: &BTreeSet<String>,
+    mentions: &dyn Fn(&str) -> bool,
+) -> BTreeSet<String> {
+    let mut reached: BTreeSet<String> = BTreeSet::new();
+    loop {
+        let before = reached.len();
+        let needs_reached = |needs: &[String]| needs.iter().any(|need| starts.contains(need) || reached.contains(need));
+        // A materialized view's indexes count too (created again with it).
+        let views: Vec<String> = schema
+            .views
+            .iter()
+            .filter(|view| {
+                needs_reached(&view.depends_on)
+                    || needs_reached(&view.parts_depend_on)
+                    || view.indexes.iter().any(|index| mentions(&index.definition))
+            })
+            .map(view_key)
+            .collect();
+        let functions: Vec<String> = schema
+            .functions
+            .iter()
+            .filter(|function| needs_reached(&function.depends_on))
+            .map(|function| format!("function {}", function.signature()))
+            .collect();
+        reached.extend(views);
+        reached.extend(functions);
+        if reached.len() == before {
+            return reached;
         }
     }
-    for view in order.iter().filter(|key| views.contains(*key)).filter_map(view_of) {
-        sql.push(create_view_with_parts(view));
+}
+
+/// The SQL rewriting a table PostgreSQL cannot change in place for an enum
+/// rebuild ([`SchemaDiff::allow_table_rewrite`]).
+struct TableRewrite {
+    /// Keeps its owner, privileges and comments, releases the sequences it
+    /// owns and renames it (with its partitions) aside, before the types
+    /// change.
+    drop: String,
+    /// Creates it again (with the new types), copies the rows, drops the
+    /// old one and adds its constraints (not foreign keys), indexes,
+    /// triggers, row security, policies and replica identity, owns its
+    /// sequences again and restores what it kept.
+    create: String,
+}
+
+/// [`TableRewrite`] of the partition tree `tree` (root first, each
+/// partition after its parent); the old names are reserved in `reserved`.
+/// `moved_value` is a column's value converted to its new type.
+fn rewrite_table(
+    schema: &DatabaseSchema,
+    tree: &[&Table],
+    reserved: &mut BTreeSet<QualifiedName>,
+    moved_value: &dyn Fn(&Column) -> String,
+) -> TableRewrite {
+    let Some(root) = tree.first() else { return TableRewrite { drop: String::new(), create: String::new() } };
+
+    let owned: Vec<(&super::Sequence, &Table)> = schema
+        .sequences
+        .iter()
+        .filter_map(|sequence| {
+            let owner = sequence.owned_by.as_ref()?;
+            tree.iter().find(|table| table.name == owner.table).map(|table| (sequence, *table))
+        })
+        .collect();
+    // The comments of its parts (foreign keys are items of their own).
+    let comments: Vec<KeptComment<'_>> = tree
+        .iter()
+        .flat_map(|table| {
+            let constraints =
+                table.constraints.iter().filter(|constraint| constraint.kind != ConstraintKind::ForeignKey).map(
+                    |constraint| KeptComment { keyword: "CONSTRAINT", table: &table.name, name: &constraint.name },
+                );
+            let indexes = table.indexes.iter().map(|index| KeptComment {
+                keyword: "INDEX",
+                table: &table.name,
+                name: &index.name,
+            });
+            let triggers = table.triggers.iter().map(|trigger| KeptComment {
+                keyword: "TRIGGER",
+                table: &table.name,
+                name: &trigger.name,
+            });
+            let policies = table.policies.iter().map(|policy| KeptComment {
+                keyword: "POLICY",
+                table: &table.name,
+                name: &policy.name,
+            });
+            constraints.chain(indexes).chain(triggers).chain(policies)
+        })
+        .collect();
+    let mut drop: Vec<String> = tree.iter().map(|table| KeptObject::table(table).save()).collect();
+    drop.extend(comments.iter().map(KeptComment::save));
+    drop.extend(owned.iter().map(|(sequence, _)| format!("ALTER SEQUENCE {} OWNED BY NONE;", sequence.name.sql())));
+    let mut old_names: Vec<QualifiedName> = Vec::new();
+    for table in tree {
+        let old = QualifiedName::new(table.name.schema.clone(), free_type_name(schema, &table.name, reserved));
+        drop.push(format!("ALTER TABLE {} RENAME TO {};", table.name.sql(), quote::identifier(&old.name)));
+        reserved.insert(old.clone());
+        old_names.push(old);
     }
-    Ok(sql.join("\n"))
+    let old_root = old_names.first().map_or_else(|| root.name.clone(), Clone::clone);
+    // An identity column's sequence (named by PostgreSQL) steps aside, so
+    // the new one can take its name; its privileges and comment are kept.
+    let identities: Vec<&Column> = root.columns.iter().filter(|column| column.identity.is_some()).collect();
+    let mut create: Vec<String> = identities
+        .iter()
+        .map(|column| {
+            let key = quote::literal(&format!("identity {}.{}", root.name, quote::identifier(&column.name)));
+            format!(
+                "DO $sqlx_schema_identity$\n\
+                 DECLARE\n    identity regclass := pg_catalog.pg_get_serial_sequence({}, {})::regclass;\n\
+                 BEGIN\n\
+                 \x20   DELETE FROM pg_temp.sqlx_schema_kept WHERE object = {key};\n\
+                 \x20   INSERT INTO pg_temp.sqlx_schema_kept (object, acl, description, name)\n\
+                 \x20   SELECT {key}, relacl, pg_catalog.obj_description(oid, 'pg_class'), relname\n\
+                 \x20   FROM pg_catalog.pg_class WHERE oid = identity;\n\
+                 \x20   EXECUTE format('ALTER SEQUENCE %s RENAME TO %I', identity, 'sqlx_schema_old_' || identity::oid);\n\
+                 END\n\
+                 $sqlx_schema_identity$;",
+                quote::literal(&old_root.sql()),
+                quote::literal(&column.name)
+            )
+        })
+        .collect();
+    create.extend(tree.iter().map(|table| render::create_table(table, &BTreeSet::new())));
+    // Every row, through the root (rows go to the new partitions): with
+    // row security off on the old one, whose policies would otherwise
+    // filter the copy (for its owner too, when forced) and lose rows; a
+    // generated column is computed again, an identity column keeps its
+    // values.
+    create.push(format!("ALTER TABLE {} NO FORCE ROW LEVEL SECURITY, DISABLE ROW LEVEL SECURITY;", old_root.sql()));
+    let copied: Vec<&Column> = root.columns.iter().filter(|column| column.generated.is_none()).collect();
+    let names: Vec<String> = copied.iter().map(|column| quote::identifier(&column.name)).collect();
+    let values: Vec<String> = copied.iter().map(|column| moved_value(column)).collect();
+    let overriding = if root
+        .columns
+        .iter()
+        .any(|column| column.identity.as_ref().is_some_and(|identity| identity.kind == super::IdentityKind::Always))
+    {
+        " OVERRIDING SYSTEM VALUE"
+    } else {
+        ""
+    };
+    create.push(format!(
+        "INSERT INTO {} ({}){overriding} SELECT {} FROM {};",
+        root.name.sql(),
+        names.join(", "),
+        values.join(", "),
+        old_root.sql()
+    ));
+    // An identity column's sequence goes on where the old one was.
+    for column in root.columns.iter().filter(|column| column.identity.is_some()) {
+        let column_literal = quote::literal(&column.name);
+        create.push(format!(
+            "SELECT pg_catalog.setval(pg_catalog.pg_get_serial_sequence({}, {column_literal}), \
+             coalesce(sequence.last_value, sequence.start_value), sequence.last_value IS NOT NULL)\n\
+             FROM pg_catalog.pg_sequences sequence\n\
+             WHERE pg_catalog.format('%I.%I', sequence.schemaname, sequence.sequencename)\n\
+             \x20   = pg_catalog.pg_get_serial_sequence({}, {column_literal});",
+            quote::literal(&root.name.sql()),
+            quote::literal(&old_root.sql())
+        ));
+    }
+    create.push(format!("DROP TABLE {};", old_root.sql()));
+    // The new identity sequences take the old names, privileges and
+    // comments.
+    for column in &identities {
+        let key = quote::literal(&format!("identity {}.{}", root.name, quote::identifier(&column.name)));
+        let grantee = "CASE WHEN privilege.grantee = 0 THEN 'PUBLIC' ELSE privilege.grantee::regrole::text END";
+        let grantable = "CASE WHEN privilege.is_grantable THEN ' WITH GRANT OPTION' ELSE '' END";
+        create.push(format!(
+            "DO $sqlx_schema_identity$\n\
+             DECLARE\n    identity regclass := pg_catalog.pg_get_serial_sequence({}, {})::regclass;\n\
+             \x20   kept record;\n    privilege record;\n    current_acl aclitem[];\n    current_owner oid;\n\
+             BEGIN\n\
+             \x20   SELECT * INTO kept FROM pg_temp.sqlx_schema_kept WHERE object = {key};\n\
+             \x20   IF NOT FOUND THEN\n\
+             \x20       RETURN;\n\
+             \x20   END IF;\n\
+             \x20   IF (SELECT relname FROM pg_catalog.pg_class WHERE oid = identity) <> kept.name THEN\n\
+             \x20       EXECUTE format('ALTER SEQUENCE %s RENAME TO %I', identity, kept.name);\n\
+             \x20   END IF;\n\
+             \x20   SELECT relacl, relowner INTO current_acl, current_owner FROM pg_catalog.pg_class WHERE oid = identity;\n\
+             \x20   IF kept.acl IS DISTINCT FROM current_acl THEN\n\
+             \x20       FOR privilege IN SELECT * FROM pg_catalog.aclexplode(coalesce(current_acl, pg_catalog.acldefault('s', current_owner))) LOOP\n\
+             \x20           EXECUTE format('REVOKE ALL ON SEQUENCE %s FROM %s', identity, {grantee});\n\
+             \x20       END LOOP;\n\
+             \x20       FOR privilege IN SELECT * FROM pg_catalog.aclexplode(coalesce(kept.acl, pg_catalog.acldefault('s', current_owner))) LOOP\n\
+             \x20           EXECUTE format('GRANT %s ON SEQUENCE %s TO %s%s', privilege.privilege_type, identity, {grantee}, {grantable});\n\
+             \x20       END LOOP;\n\
+             \x20   END IF;\n\
+             \x20   IF kept.description IS NOT NULL THEN\n\
+             \x20       EXECUTE format('COMMENT ON SEQUENCE %s IS %L', identity, kept.description);\n\
+             \x20   END IF;\n\
+             END\n\
+             $sqlx_schema_identity$;",
+            quote::literal(&root.name.sql()),
+            quote::literal(&column.name)
+        ));
+    }
+    for table in tree {
+        create.extend(
+            table
+                .constraints
+                .iter()
+                .filter(|constraint| constraint.kind != ConstraintKind::ForeignKey)
+                .map(|constraint| add_constraint(table, constraint)),
+        );
+        create.extend(
+            table
+                .indexes
+                .iter()
+                .map(|index| create_index(table.partition_key.as_ref().map(|_| &table.name), &index.definition)),
+        );
+        if let Some(identity) = &table.replica_identity {
+            create.push(render::set_replica_identity(&table.name, Some(identity)));
+        }
+        create.extend(table.triggers.iter().map(|trigger| create_trigger(&table.name, trigger)));
+        create.extend(render::row_security(table));
+        create.extend(table.policies.iter().map(|policy| create_policy(table, policy)));
+    }
+    for (sequence, table) in &owned {
+        if let Some(owner) = &sequence.owned_by {
+            create.push(format!(
+                "ALTER SEQUENCE {} OWNED BY {}.{};",
+                sequence.name.sql(),
+                table.name.sql(),
+                quote::identifier(&owner.column)
+            ));
+        }
+    }
+    create.extend(comments.iter().map(KeptComment::restore));
+    create.extend(tree.iter().map(|table| KeptObject::table(table).restore()));
+    TableRewrite { drop: drop.join("\n"), create: create.join("\n") }
+}
+
+/// The table at the root of `table`'s partitioning (`table` itself when it
+/// is no partition); `None` when a parent is missing.
+fn root_table<'schema>(schema: &'schema DatabaseSchema, table: &'schema Table) -> Option<&'schema Table> {
+    let mut root = table;
+    // A partition tree is far shallower; this only bounds a broken model.
+    for _ in 0..64 {
+        let Some(partition) = &root.partition_of else { return Some(root) };
+        root = schema.table(&partition.parent)?;
+    }
+    None
+}
+
+/// A type the up SQL rebuilds at the end of the direction
+/// ([`Differ::rebuild_types`]), or the down SQL ([`Differ::rebuild_down`]).
+struct PendingRebuild {
+    key: String,
+    name: QualifiedName,
+    /// Its `CREATE` statement as it becomes.
+    create: String,
+    /// What is added to it once the columns have moved.
+    after_columns: Vec<String>,
+    /// The note saying why and what makes it fail.
+    why: String,
+    /// What a person is left with when it cannot be generated.
+    refused: String,
+    /// A composite type's attributes before and after (its values are
+    /// converted attribute by attribute, by name).
+    shapes: Option<CompositeShapes>,
+    /// The down SQL's rebuild back, in the same step (a composite type's:
+    /// the down SQL runs it at the same point, before restoring what reads
+    /// the type as it was).
+    undo: Option<Box<PendingRebuild>>,
+}
+
+/// A composite type's attributes before and after a rebuild: each new
+/// attribute takes the value of the old one of its name (cast to its new
+/// type), or `NULL`.
+#[derive(Clone)]
+struct CompositeShapes {
+    before: Vec<CompositeAttribute>,
+    after: Vec<CompositeAttribute>,
+}
+
+/// `CREATE DOMAIN` of `domain` without its `NOT VALID` checks, and those
+/// added after (once a rebuild has moved the columns: moving them through
+/// the new domain would check the rows those checks were meant to skip).
+/// `without` names checks left out altogether (added by rebuild items).
+fn domain_without_unvalidated(domain: &Domain, without: &[&str]) -> (String, Vec<String>) {
+    let mut created = domain.clone();
+    created.constraints.retain(|constraint| {
+        !constraint.definition.ends_with(" NOT VALID") && !without.contains(&constraint.name.as_str())
+    });
+    let later = domain
+        .constraints
+        .iter()
+        .filter(|constraint| {
+            constraint.definition.ends_with(" NOT VALID") && !without.contains(&constraint.name.as_str())
+        })
+        .map(|constraint| {
+            format!(
+                "ALTER DOMAIN {} ADD CONSTRAINT {} {};",
+                domain.name.sql(),
+                quote::identifier(&constraint.name),
+                constraint.definition
+            )
+        })
+        .collect();
+    (render::create_domain(&created), later)
+}
+
+/// `CREATE TYPE ... AS ENUM` with `labels`.
+fn enum_create(name: &QualifiedName, labels: &[String]) -> String {
+    let listed: Vec<String> = labels.iter().map(|label| quote::literal(label)).collect();
+    format!("CREATE TYPE {} AS ENUM ({});", name.sql(), listed.join(", "))
+}
+
+/// What [`recreate_type`] rebuilds, and where.
+struct TypeChange<'schema> {
+    /// The schema the database has then (apart from the type's change).
+    schema: &'schema DatabaseSchema,
+    /// The type's key (`enum public.mood`, `domain public.positive`).
+    key: &'schema str,
+    name: &'schema QualifiedName,
+    /// Its `CREATE` statement as it becomes.
+    create: &'schema str,
+    /// What is added to it once the columns have moved.
+    after_columns: &'schema [String],
+    /// What later files of the migration add (the up SQL only).
+    later: Option<&'schema LaterFiles<'schema>>,
+    /// The major version of the server the migration runs on (0: unknown):
+    /// a generated column's expression can be changed from PostgreSQL 17 on.
+    server_major_version: u32,
+    /// [`SchemaDiff::allow_table_rewrite`].
+    allow_table_rewrite: bool,
+    /// For a composite type: its attributes before and after. Its values,
+    /// and those of the types built on it, then convert through casts
+    /// mapping attributes by name ([`conversion_cast`]) instead of text.
+    shapes: Option<&'schema CompositeShapes>,
+}
+
+/// A cast from a composite type renamed aside to the one replacing it, by
+/// a temporary function mapping attributes by name ([`CompositeShapes`]):
+/// `ALTER TABLE ... TYPE ... USING` then converts its values, in arrays,
+/// in domains over it and in composite types holding it (whose own
+/// conversions cast the attribute) too. An assignment cast, so a
+/// generated column of the type changes type without `USING`.
+struct Conversion {
+    create: String,
+    drop: String,
+}
+
+/// Why converting values from `shapes.before` to `shapes.after` fails, if
+/// no attribute is kept: every value becomes a row of `NULL`s, which an
+/// attribute of a `NOT NULL` domain (of `schema`) refuses.
+fn nulls_refused(schema: &DatabaseSchema, shapes: &CompositeShapes) -> Option<String> {
+    if shapes.after.iter().any(|attribute| shapes.before.iter().any(|before| before.name == attribute.name)) {
+        return None;
+    }
+    let attribute = shapes.after.iter().find(|attribute| {
+        schema.domains.iter().any(|domain| domain.not_null && spellings(&domain.name).contains(&attribute.data_type))
+    })?;
+    Some(format!(
+        "no attribute is kept, so its values become rows of NULLs, which attribute {} (of a NOT NULL domain) \
+         refuses; change it by hand",
+        quote::identifier(&attribute.name)
+    ))
+}
+
+/// How the server may print type `name` (an older one does not quote a name
+/// that became a keyword later).
+fn spellings(name: &QualifiedName) -> [String; 2] {
+    [
+        name.sql(),
+        format!(
+            "{}.{}",
+            quote::identifier_ignoring_keywords(&name.schema),
+            quote::identifier_ignoring_keywords(&name.name)
+        ),
+    ]
+}
+
+/// [`Conversion`] number `index` of the rebuild from `old` to `new`. The
+/// new value is built field by field in PL/pgSQL: an assignment casts as
+/// storing a value does (a value too long for a `varchar(n)` fails, where
+/// an explicit `CAST` would cut it). The fields are always quoted (before
+/// PostgreSQL 14 PL/pgSQL cannot assign to `value.by` and other words it
+/// reserves). An attribute only the new type has stays unset (no `NOT NULL`
+/// domain check), unless none is kept: then they are set to `NULL`, so a
+/// row of `NULL`s stays a row.
+fn conversion_cast(index: usize, old: &QualifiedName, new: &QualifiedName, shapes: &CompositeShapes) -> Conversion {
+    let body = if shapes.after.is_empty() {
+        format!("BEGIN RETURN ROW()::{}; END", new.sql())
+    } else {
+        let kept = |attribute: &CompositeAttribute| shapes.before.iter().any(|before| before.name == attribute.name);
+        let none_kept = !shapes.after.iter().any(kept);
+        let assignments: Vec<String> = shapes
+            .after
+            .iter()
+            .filter_map(|attribute| {
+                let field = quote::always(&attribute.name);
+                if kept(attribute) {
+                    Some(format!("sqlx_schema_value.{field} := ($1).{field};"))
+                } else {
+                    none_kept.then(|| format!("sqlx_schema_value.{field} := NULL;"))
+                }
+            })
+            .collect();
+        format!(
+            "DECLARE sqlx_schema_value {}; BEGIN {} RETURN sqlx_schema_value; END",
+            new.sql(),
+            assignments.join(" ")
+        )
+    };
+    let function = format!("pg_temp.sqlx_schema_convert_{index}({})", old.sql());
+    Conversion {
+        create: format!(
+            "CREATE FUNCTION {function} RETURNS {} LANGUAGE plpgsql IMMUTABLE STRICT AS {};\n\
+             CREATE CAST ({} AS {}) WITH FUNCTION {function} AS ASSIGNMENT;",
+            new.sql(),
+            quote::literal(&body),
+            old.sql(),
+            new.sql()
+        ),
+        drop: format!("DROP CAST ({} AS {});\nDROP FUNCTION {function};", old.sql(), new.sql()),
+    }
+}
+
+/// The SQL rebuilding an enum ([`recreate_type`]), and the materialized
+/// views it recreates that stay empty because one they read holds no rows.
+struct EnumRebuild {
+    sql: String,
+    left_empty: Vec<String>,
+    /// Whether it creates routines again (their bodies are not checked).
+    routines: bool,
+}
+
+/// An object (or part of one) an enum rebuild drops and creates again.
+struct RebuildItem {
+    /// Its key, as [`DatabaseSchema::compare`] names it (a part: e.g.
+    /// `policy public.t.p`).
+    key: String,
+    /// What it needs (keys); only those among the rebuilt items count.
+    needs: Vec<String>,
+    drop: String,
+    create: String,
+}
+
+/// `items` in dependency order: each after the items it needs, otherwise in
+/// the order given (also when the needs make a cycle).
+fn in_dependency_order(items: Vec<RebuildItem>) -> Vec<RebuildItem> {
+    let keys: BTreeSet<String> = items.iter().map(|item| item.key.clone()).collect();
+    let mut placed: BTreeSet<String> = BTreeSet::new();
+    let mut remaining = items;
+    let mut ordered = Vec::new();
+    while !remaining.is_empty() {
+        let ready = remaining.iter().position(|item| {
+            item.needs.iter().all(|need| *need == item.key || placed.contains(need) || !keys.contains(need))
+        });
+        let item = remaining.remove(ready.unwrap_or(0));
+        placed.insert(item.key.clone());
+        ordered.push(item);
+    }
+    ordered
 }
 
 /// A name for enum `name` while it is rebuilt: `<name>__old` (shortened to
 /// fit 63 bytes at a character boundary), numbered when a type or relation
 /// of its schema already has it.
-fn free_type_name(schema: &DatabaseSchema, name: &QualifiedName) -> String {
+fn free_type_name(schema: &DatabaseSchema, name: &QualifiedName, reserved: &BTreeSet<QualifiedName>) -> String {
     let in_schema = |other: &QualifiedName| other.schema == name.schema;
     let taken: BTreeSet<&str> = schema
         .enums
@@ -2705,6 +4607,7 @@ fn free_type_name(schema: &DatabaseSchema, name: &QualifiedName) -> String {
         .chain(schema.sequences.iter().map(|item| &item.name))
         .chain(schema.tables.iter().map(|item| &item.name))
         .chain(schema.views.iter().map(|item| &item.name))
+        .chain(reserved)
         .filter(|other| in_schema(other))
         .map(|other| other.name.as_str())
         .collect();
@@ -2723,39 +4626,230 @@ fn free_type_name(schema: &DatabaseSchema, name: &QualifiedName) -> String {
     }
 }
 
-/// Attributes added at the end of a composite type are added in place;
-/// other changes are left to a person.
-fn composite_changes(steps: &mut Steps, current: &CompositeType, desired: &CompositeType) {
-    let Some(added) = desired.attributes.strip_prefix(current.attributes.as_slice()) else {
-        steps.manual(
-            format!("type {}", desired.name),
-            "attributes dropped, changed or reordered; change it by hand (ALTER TYPE)",
-        );
-        return;
+/// Attributes added at the end of a composite type, added in place in the
+/// directions that only add (the down SQL dropping them in place); the
+/// other directions rebuild the type.
+fn composite_changes(steps: &mut Steps, current: &CompositeType, desired: &CompositeType, directions: Directions) {
+    let added_up = desired.attributes.strip_prefix(current.attributes.as_slice()).filter(|_| directions.up);
+    let added_down = current.attributes.strip_prefix(desired.attributes.as_slice()).filter(|_| directions.down);
+    let drop = |attribute: &CompositeAttribute| {
+        format!("ALTER TYPE {} DROP ATTRIBUTE {};", desired.name.sql(), quote::identifier(&attribute.name))
     };
-    for attribute in added {
+    let add = |attribute: &CompositeAttribute| {
         let mut definition = format!("{} {}", quote::identifier(&attribute.name), attribute.data_type);
         if let Some(collation) = &attribute.collation {
             definition.push_str(&format!(" COLLATE {collation}"));
         }
+        format!("ALTER TYPE {} ADD ATTRIBUTE {definition};", desired.name.sql())
+    };
+    for attribute in added_up.unwrap_or_default() {
         steps.add_changing(
             Subject {
                 object: format!("type {}", desired.name),
                 adds: Some(Added::Part(quote::identifier(&attribute.name))),
             },
             Phase::AlterTable,
-            format!("ALTER TYPE {} ADD ATTRIBUTE {definition};", desired.name.sql()),
-            format!("ALTER TYPE {} DROP ATTRIBUTE {};", desired.name.sql(), quote::identifier(&attribute.name)),
+            add(attribute),
+            drop(attribute),
         );
+    }
+    for attribute in added_down.unwrap_or_default() {
+        steps.add_down(Phase::AlterTable, add(attribute));
     }
 }
 
-fn domain_changes(steps: &mut Steps, current: &Domain, desired: &Domain) {
+/// What a rebuild of a composite type from `from` to `to` loses: the values
+/// of attributes dropped and those cast to another type (a note's end).
+fn attribute_losses(from: &CompositeType, to: &CompositeType) -> String {
+    let mut losses = String::new();
+    let dropped: Vec<String> = from
+        .attributes
+        .iter()
+        .filter(|attribute| !to.attributes.iter().any(|kept| kept.name == attribute.name))
+        .map(|attribute| quote::identifier(&attribute.name))
+        .collect();
+    if !dropped.is_empty() {
+        losses.push_str(&format!(
+            "; the values of attribute(s) {} are dropped (a renamed attribute shows as dropped and added: move \
+             values that must be kept in a migration code step)",
+            dropped.join(", ")
+        ));
+    }
+    let cast: Vec<String> = to
+        .attributes
+        .iter()
+        .filter_map(|attribute| {
+            let before = from.attributes.iter().find(|before| before.name == attribute.name)?;
+            (before.data_type != attribute.data_type && !is_safe_widening(&before.data_type, &attribute.data_type))
+                .then(|| {
+                    format!("{} ({} to {})", quote::identifier(&attribute.name), before.data_type, attribute.data_type)
+                })
+        })
+        .collect();
+    if !cast.is_empty() {
+        losses.push_str(&format!(
+            "; the values of attribute(s) {} are converted to the new type as stored values are, which fails \
+             for a value that does not convert or does not fit (convert those in a migration code step)",
+            cast.join(", ")
+        ));
+    }
+    losses
+}
+
+/// The directions in which a change is made in place (the other ones
+/// rebuild the object).
+#[derive(Clone, Copy)]
+struct Directions {
+    up: bool,
+    down: bool,
+}
+
+/// Whether turning domain `from` into `to` cannot be done in place: its
+/// base type or collation changes, or a check or `NOT NULL` is added
+/// (PostgreSQL then checks every column of it, and refuses when a stored
+/// column holds it in a container, [`held_in_containers`]) while one of
+/// `schemas` (the schemas before and after: a container may be added in
+/// the same migration) has such a column.
+fn domain_needs_rebuild(schemas: &[&DatabaseSchema], from: &Domain, to: &Domain) -> bool {
+    if from.base_type != to.base_type || from.collation != to.collation {
+        return true;
+    }
+    // A check added `NOT VALID` is not checked against the rows, which
+    // PostgreSQL allows in place.
+    let adds_check = to
+        .constraints
+        .iter()
+        .any(|constraint| !from.constraints.contains(constraint) && !constraint.definition.ends_with(" NOT VALID"))
+        || (to.not_null && !from.not_null);
+    let key = format!("domain {}", from.name);
+    adds_check && schemas.iter().any(|schema| held_in_containers(schema, &key))
+}
+
+/// The types built on type `key` (keys: domains over it, composite types
+/// and tables' row types with an attribute of it, transitively, `key`
+/// included), and which of them hold it in a container (an array of a type
+/// built on it, a composite type, a table's row type, a domain over such).
+struct TypesBuiltOn {
+    built_on: BTreeSet<String>,
+    containers: BTreeSet<String>,
+}
+
+impl TypesBuiltOn {
+    fn of(schema: &DatabaseSchema, key: &str) -> Self {
+        let mut types = TypesBuiltOn { built_on: BTreeSet::from([key.to_owned()]), containers: BTreeSet::new() };
+        loop {
+            let before = (types.built_on.len(), types.containers.len());
+            let names = type_names(schema, &types.built_on);
+            let container_names = type_names(schema, &types.containers);
+            let holds = |data_type: &str| match data_type.strip_suffix("[]") {
+                Some(element) => names.contains(element),
+                None => container_names.contains(data_type),
+            };
+            for domain in &schema.domains {
+                let domain_key = format!("domain {}", domain.name);
+                if domain.depends_on.iter().any(|need| types.built_on.contains(need)) {
+                    types.built_on.insert(domain_key.clone());
+                }
+                if holds(&domain.base_type) {
+                    types.containers.insert(domain_key);
+                }
+            }
+            for composite in &schema.composite_types {
+                if composite.depends_on.iter().any(|need| types.built_on.contains(need)) {
+                    types.built_on.insert(format!("type {}", composite.name));
+                    types.containers.insert(format!("type {}", composite.name));
+                }
+            }
+            for table in &schema.tables {
+                if table.columns.iter().any(|column| {
+                    let element = column.data_type.strip_suffix("[]").unwrap_or(&column.data_type);
+                    names.contains(element) || holds(&column.data_type)
+                }) {
+                    types.built_on.insert(format!("table {}", table.name));
+                    types.containers.insert(format!("table {}", table.name));
+                }
+            }
+            if (types.built_on.len(), types.containers.len()) == before {
+                return types;
+            }
+        }
+    }
+}
+
+/// The names (as `format_type` may print them) of the types `keys`.
+fn type_names(schema: &DatabaseSchema, keys: &BTreeSet<String>) -> BTreeSet<String> {
+    let spellings = |name: &QualifiedName| -> [String; 2] {
+        [
+            name.sql(),
+            format!(
+                "{}.{}",
+                quote::identifier_ignoring_keywords(&name.schema),
+                quote::identifier_ignoring_keywords(&name.name)
+            ),
+        ]
+    };
+    schema
+        .domains
+        .iter()
+        .map(|domain| (format!("domain {}", domain.name), &domain.name))
+        .chain(schema.composite_types.iter().map(|composite| (format!("type {}", composite.name), &composite.name)))
+        .chain(schema.tables.iter().map(|table| (format!("table {}", table.name), &table.name)))
+        .chain(schema.enums.iter().map(|enumeration| (format!("enum {}", enumeration.name), &enumeration.name)))
+        .filter(|(object, _)| keys.contains(object))
+        .flat_map(|(_, name)| spellings(name))
+        .collect()
+}
+
+/// Whether a stored column (of a table or materialized view) holds type
+/// `key` inside a container ([`TypesBuiltOn`]), which makes PostgreSQL
+/// refuse to add a check or `NOT NULL` to it in place. A materialized
+/// view's columns are not in the model: one that depends on a type built
+/// on it counts (a plain column of the domain too: a needless rebuild, not
+/// a failing one). A container no stored column uses does not count.
+fn held_in_containers(schema: &DatabaseSchema, key: &str) -> bool {
+    let types = TypesBuiltOn::of(schema, key);
+    let names = type_names(schema, &types.built_on);
+    let container_names = type_names(schema, &types.containers);
+    let holds = |data_type: &str| match data_type.strip_suffix("[]") {
+        Some(element) => names.contains(element),
+        None => container_names.contains(data_type),
+    };
+    schema.tables.iter().any(|table| table.columns.iter().any(|column| holds(&column.data_type)))
+        || schema.views.iter().filter(|view| view.materialized).any(|view| {
+            // Its column types: a type built on it (not the tables it reads).
+            view.depends_on.iter().any(|need| types.built_on.contains(need) && !need.starts_with("table "))
+        })
+}
+
+/// The stored columns whose type holds table `table`'s row type (it, an
+/// array of it, a type built on it): PostgreSQL then refuses to change the
+/// type of any column of `table`.
+fn row_type_users(schema: &DatabaseSchema, table: &QualifiedName) -> Vec<String> {
+    let key = format!("table {table}");
+    let types = TypesBuiltOn::of(schema, &key);
+    let names = type_names(schema, &types.built_on);
+    schema
+        .tables
+        .iter()
+        .flat_map(|other| {
+            other
+                .columns
+                .iter()
+                .filter(|column| names.contains(column.data_type.strip_suffix("[]").unwrap_or(&column.data_type)))
+                .map(move |column| format!("{}.{}", other.name, quote::identifier(&column.name)))
+        })
+        .collect()
+}
+
+fn domain_changes(steps: &mut Steps, current: &Domain, desired: &Domain, directions: Directions) {
     let name = desired.name.sql();
     if current.base_type != desired.base_type || current.collation != desired.collation {
-        steps.manual(format!("domain {}", desired.name), "its base type or collation changes; change it by hand");
+        // Rebuilt in both directions.
         return;
     }
+    // A change made in place in one direction only; the other rebuilds.
+    let up = |sql: String| if directions.up { sql } else { String::new() };
+    let down = |sql: String| if directions.down { sql } else { String::new() };
     if current.default != desired.default {
         let set = |default: &Option<String>| match default {
             Some(default) => format!("ALTER DOMAIN {name} SET DEFAULT {default};"),
@@ -2764,24 +4858,24 @@ fn domain_changes(steps: &mut Steps, current: &Domain, desired: &Domain) {
         steps.add_changing(
             Subject::new(format!("domain {}", desired.name)),
             Phase::CreateObject,
-            set(&desired.default),
-            set(&current.default),
+            up(set(&desired.default)),
+            down(set(&current.default)),
         );
     }
     if current.not_null != desired.not_null {
         let set = |not_null: bool| format!("ALTER DOMAIN {name} {} NOT NULL;", if not_null { "SET" } else { "DROP" });
-        steps.add(Phase::CreateObject, set(desired.not_null), set(current.not_null));
+        steps.add(Phase::CreateObject, up(set(desired.not_null)), down(set(current.not_null)));
     }
     for constraint in &current.constraints {
         if !desired.constraints.contains(constraint) {
             steps.add(
                 Phase::DropConstraint,
-                format!("ALTER DOMAIN {name} DROP CONSTRAINT {};", quote::identifier(&constraint.name)),
-                format!(
+                up(format!("ALTER DOMAIN {name} DROP CONSTRAINT {};", quote::identifier(&constraint.name))),
+                down(format!(
                     "ALTER DOMAIN {name} ADD CONSTRAINT {} {};",
                     quote::identifier(&constraint.name),
                     constraint.definition
-                ),
+                )),
             );
         }
     }
@@ -2790,12 +4884,18 @@ fn domain_changes(steps: &mut Steps, current: &Domain, desired: &Domain) {
             steps.add_changing(
                 Subject::new(format!("domain {}", desired.name)),
                 Phase::AddConstraint,
-                format!(
+                up(format!(
                     "ALTER DOMAIN {name} ADD CONSTRAINT {} {};",
                     quote::identifier(&constraint.name),
                     constraint.definition
-                ),
-                format!("ALTER DOMAIN {name} DROP CONSTRAINT {};", quote::identifier(&constraint.name)),
+                )),
+                // (When the up SQL rebuilds, or leaves that to a person, the
+                // check may not be there.)
+                down(format!(
+                    "ALTER DOMAIN {name} DROP CONSTRAINT {}{};",
+                    if directions.up { "" } else { "IF EXISTS " },
+                    quote::identifier(&constraint.name)
+                )),
             );
         }
     }
@@ -3369,10 +5469,11 @@ impl TableParts<'_> {
                 };
                 let restored =
                     original.constraints.iter().find(|item| item.name == constraint.name).unwrap_or(constraint);
+                let schemas = [self.later.current, self.later.desired];
                 steps.add(
                     phase,
                     format!("ALTER TABLE {table} DROP CONSTRAINT {};", quote::identifier(&constraint.name)),
-                    add_constraint(original, restored),
+                    foreign_key_checked(&schemas, restored, &add_constraint(original, restored)),
                 );
             }
         }
@@ -3388,14 +5489,27 @@ impl TableParts<'_> {
                     let added = add_constraint(desired, constraint);
                     let added = format!("{} NOT VALID;", added.trim_end_matches(';'));
                     steps.add(Phase::AddNotValid, added, drop);
+                    let schemas = [self.later.current, self.later.desired];
                     steps.add(
                         Phase::Validate,
-                        format!("ALTER TABLE {table} VALIDATE CONSTRAINT {};", quote::identifier(&constraint.name)),
+                        foreign_key_checked(
+                            &schemas,
+                            constraint,
+                            &format!(
+                                "ALTER TABLE {table} VALIDATE CONSTRAINT {};",
+                                quote::identifier(&constraint.name)
+                            ),
+                        ),
                         "",
                     );
                 } else if self.later.adds_constraint(desired, constraint) {
                     // A foreign key to a unique index built concurrently: after it.
-                    steps.add(Phase::AddNotValid, add_constraint(desired, constraint), drop);
+                    let schemas = [self.later.current, self.later.desired];
+                    steps.add(
+                        Phase::AddNotValid,
+                        foreign_key_checked(&schemas, constraint, &add_constraint(desired, constraint)),
+                        drop,
+                    );
                 } else {
                     let phase = if constraint.kind == ConstraintKind::ForeignKey {
                         Phase::AddForeignKey
@@ -3406,7 +5520,9 @@ impl TableParts<'_> {
                         object: format!("table {}", desired.name),
                         adds: Some(Added::Constraint(constraint_key(&desired.name, &constraint.name))),
                     };
-                    steps.add_changing(subject, phase, add_constraint(desired, constraint), drop);
+                    let schemas = [self.later.current, self.later.desired];
+                    let added = foreign_key_checked(&schemas, constraint, &add_constraint(desired, constraint));
+                    steps.add_changing(subject, phase, added, drop);
                 }
             }
         }
@@ -3511,6 +5627,34 @@ impl TableParts<'_> {
 mod tests {
     use super::*;
     use crate::schema::{ColumnReference, Constraint};
+
+    #[test]
+    fn a_composite_conversion_maps_attributes_by_name() {
+        let attribute = |name: &str, data_type: &str| CompositeAttribute {
+            name: name.to_owned(),
+            data_type: data_type.to_owned(),
+            collation: None,
+        };
+        let shapes = CompositeShapes {
+            before: vec![attribute("width", "integer"), attribute("Note", "text"), attribute("height", "integer")],
+            after: vec![attribute("height", "bigint"), attribute("depth", "integer"), attribute("width", "integer")],
+        };
+        let old = QualifiedName::new("shop".to_owned(), "dims__old");
+        let new = QualifiedName::new("shop".to_owned(), "dims");
+        let conversion = conversion_cast(2, &old, &new, &shapes);
+        assert_eq!(
+            conversion.create,
+            "CREATE FUNCTION pg_temp.sqlx_schema_convert_2(shop.dims__old) RETURNS shop.dims LANGUAGE plpgsql \
+             IMMUTABLE STRICT AS 'DECLARE sqlx_schema_value shop.dims; BEGIN sqlx_schema_value.\"height\" := \
+             ($1).\"height\"; sqlx_schema_value.\"width\" := ($1).\"width\"; RETURN sqlx_schema_value; END';\n\
+             CREATE CAST (shop.dims__old AS shop.dims) WITH FUNCTION pg_temp.sqlx_schema_convert_2(shop.dims__old) \
+             AS ASSIGNMENT;"
+        );
+        assert_eq!(
+            conversion.drop,
+            "DROP CAST (shop.dims__old AS shop.dims);\nDROP FUNCTION pg_temp.sqlx_schema_convert_2(shop.dims__old);"
+        );
+    }
 
     fn column(name: &str, data_type: &str) -> Column {
         Column {
@@ -3763,6 +5907,133 @@ mod tests {
         // And the down SQL of an addition rebuilds the type without it.
         let down = added.down.concat();
         assert!(down.contains("CREATE TYPE public.mood AS ENUM ('sad', 'happy');"), "{down}");
+    }
+
+    #[test]
+    fn an_enum_rebuild_refills_the_materialized_views_it_recreates_unless_they_held_no_rows() {
+        let view = |name: &str, populated: bool, depends_on: &[&str]| View {
+            name: QualifiedName::new("public", name),
+            materialized: true,
+            definition: " SELECT person.mood\n   FROM public.person;".to_owned(),
+            populated,
+            options: Vec::new(),
+            indexes: Vec::new(),
+            replica_identity: None,
+            triggers: Vec::new(),
+            depends_on: depends_on.iter().map(|need| (*need).to_owned()).collect(),
+            parts_depend_on: Vec::new(),
+        };
+        let on_person = ["table public.person", "enum public.mood"];
+        // `unfilled` holds no rows in the database, though the desired
+        // schema (whose flag is not compared) says it does; `reader` reads
+        // `outside`, which holds no rows and is not rebuilt.
+        let with_labels = |labels: &[&str], unfilled_populated: bool| DatabaseSchema {
+            enums: vec![EnumType {
+                name: QualifiedName::new("public", "mood"),
+                labels: labels.iter().map(|label| (*label).to_owned()).collect(),
+            }],
+            tables: vec![{
+                let mut person = table("person", vec![column("mood", "public.mood")]);
+                person.depends_on = vec!["enum public.mood".to_owned()];
+                person.own_depends_on = vec!["enum public.mood".to_owned()];
+                person
+            }],
+            views: vec![
+                view("filled", true, &on_person),
+                view("outside", false, &[]),
+                view("reader", true, &["table public.person", "enum public.mood", "materialized view public.outside"]),
+                view("unfilled", unfilled_populated, &on_person),
+            ],
+            schemas: vec!["public".to_owned()],
+            ..DatabaseSchema::default()
+        };
+        let removed = SchemaDiff::new(with_labels(&["sad", "happy"], false), with_labels(&["happy"], true))
+            .generate(&SchemaDiffOptions::default())
+            .unwrap();
+        assert!(removed.manual.is_empty(), "{:?}", removed.manual);
+        let up = removed.up.concat();
+        let position = |text: &str| up.find(text).unwrap_or_else(|| panic!("{text} in {up}"));
+        for name in ["filled", "reader", "unfilled"] {
+            assert!(up.contains(&format!("CREATE MATERIALIZED VIEW public.{name} AS\n")), "{up}");
+            assert!(position("ALTER COLUMN mood TYPE") < position(&format!("public.{name} AS")), "{up}");
+            assert!(position(&format!("public.{name} AS")) < position("DROP TYPE public.mood__old;"), "{up}");
+        }
+        assert!(position("DROP TYPE public.mood__old;") < position("REFRESH MATERIALIZED VIEW public.filled;"), "{up}");
+        assert!(!up.contains("REFRESH MATERIALIZED VIEW public.unfilled"), "{up}");
+        assert!(!up.contains("REFRESH MATERIALIZED VIEW public.reader"), "{up}");
+        assert!(
+            removed
+                .notes
+                .iter()
+                .any(|note| note.starts_with("materialized view public.reader: recreated WITH NO DATA")),
+            "{:?}",
+            removed.notes
+        );
+    }
+
+    #[test]
+    fn a_domain_is_held_in_a_container_only_by_a_stored_column() {
+        use crate::schema::{CompositeType, Domain};
+        let domain = |name: &str, base_type: &str, depends_on: &[&str]| Domain {
+            name: QualifiedName::new("public", name),
+            base_type: base_type.to_owned(),
+            not_null: false,
+            default: None,
+            collation: None,
+            constraints: Vec::new(),
+            depends_on: depends_on.iter().map(|need| (*need).to_owned()).collect(),
+            own_depends_on: Vec::new(),
+            constraints_depend_on: BTreeMap::new(),
+            default_depends_on: Vec::new(),
+        };
+        let base = || {
+            let mut schema = schema(vec![]);
+            schema.domains = vec![domain("d", "integer", &[]), domain("e", "public.d[]", &["domain public.d"])];
+            schema.composite_types = vec![CompositeType {
+                name: QualifiedName::new("public", "c"),
+                attributes: Vec::new(),
+                depends_on: vec!["domain public.d".to_owned()],
+            }];
+            schema
+        };
+        let held = |columns: Vec<Vec<Column>>| {
+            let mut schema = base();
+            schema.tables =
+                columns.into_iter().enumerate().map(|(index, columns)| table(&format!("t{index}"), columns)).collect();
+            held_in_containers(&schema, "domain public.d")
+        };
+        // Containers no column uses, and a plain column of the domain.
+        assert!(!held(vec![]));
+        assert!(!held(vec![vec![column("v", "public.d")]]));
+        // Stored containers: an array, a composite, a domain over an array,
+        // a table's row type with a column of it.
+        assert!(held(vec![vec![column("v", "public.d[]")]]));
+        assert!(held(vec![vec![column("v", "public.c")]]));
+        assert!(held(vec![vec![column("v", "public.e")]]));
+        assert!(held(vec![vec![column("v", "public.d")], vec![column("row", "public.t0")]]));
+    }
+
+    #[test]
+    fn rebuild_items_come_after_what_they_need_and_otherwise_keep_their_order() {
+        let item = |key: &str, needs: &[&str]| RebuildItem {
+            key: key.to_owned(),
+            needs: needs.iter().map(|need| (*need).to_owned()).collect(),
+            drop: String::new(),
+            create: String::new(),
+        };
+        let keys = |items: Vec<RebuildItem>| items.into_iter().map(|item| item.key).collect::<Vec<_>>();
+        // A policy reading a view, a check calling a function, a function
+        // needing a constraint; needs outside the items do not count.
+        let ordered = in_dependency_order(vec![
+            item("view v", &["function f", "table t"]),
+            item("function f", &["constraint t.k"]),
+            item("constraint t.c", &["function f"]),
+            item("constraint t.k", &[]),
+            item("policy t.p", &["view v"]),
+        ]);
+        assert_eq!(keys(ordered), ["constraint t.k", "function f", "view v", "constraint t.c", "policy t.p"]);
+        // A cycle falls back to the order given.
+        assert_eq!(keys(in_dependency_order(vec![item("a", &["b"]), item("b", &["a"])])), ["a", "b"]);
     }
 
     #[test]
@@ -4161,7 +6432,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_cycle_through_a_partition_key_is_refused_even_with_a_default_closing_it_too() {
+    fn a_new_cycle_through_a_partition_key_is_broken_by_a_placeholder_function() {
         use crate::schema::{Function, RoutineKind};
         let need = || vec!["function public.counted_rows()".to_owned()];
         let mut number = column("number", "bigint");
@@ -4180,11 +6451,52 @@ mod tests {
             definition: "CREATE OR REPLACE FUNCTION public.counted_rows()\n RETURNS bigint\n LANGUAGE sql\n IMMUTABLE\nBEGIN ATOMIC\n SELECT count(*) AS count\n    FROM public.counted;\nEND\n".to_owned(),
             depends_on: vec!["table public.counted".to_owned()],
         }];
+        let placeholder = "CREATE OR REPLACE FUNCTION public.counted_rows()\n RETURNS bigint\n LANGUAGE plpgsql\n \
+                           IMMUTABLE\nAS $placeholder$BEGIN RETURN 1; END$placeholder$;";
+        let real = "BEGIN ATOMIC\n SELECT count(*) AS count";
+        let rendered = desired.render_sql().unwrap().sql;
+        let position = |text: &str| rendered.find(text).unwrap_or_else(|| panic!("{text} in {rendered}"));
+        assert!(position(placeholder) < position("CREATE TABLE public.counted"), "{rendered}");
+        assert!(position("CREATE TABLE public.counted") < position(real), "{rendered}");
+        // The function exists when the table is created: the default comes with it.
+        assert!(rendered.contains("number bigint DEFAULT public.counted_rows()"), "{rendered}");
+        let result = SchemaDiff::new(schema(vec![]), desired).generate(&SchemaDiffOptions::default()).unwrap();
+        let (up, down) = (result.up.concat(), result.down.concat());
+        let position = |text: &str| up.find(text).unwrap_or_else(|| panic!("{text} in {up}"));
+        assert!(position(placeholder) < position("CREATE TABLE public.counted"), "{up}");
+        assert!(position("CREATE TABLE public.counted") < position(real), "{up}");
+        // Down: the placeholder back (the function no longer reads the
+        // table), the table dropped, then the function.
+        let drop = |text: &str| down.find(text).unwrap_or_else(|| panic!("{text} in {down}"));
+        assert!(drop(placeholder) < drop("DROP TABLE public.counted"), "{down}");
+        assert!(drop("DROP TABLE public.counted") < drop("DROP FUNCTION public.counted_rows()"), "{down}");
+    }
+
+    #[test]
+    fn a_cycle_through_a_function_whose_signature_names_the_table_is_refused() {
+        use crate::schema::{Function, RoutineKind};
+        let need = || vec!["function public.counted_rows(public.counted)".to_owned()];
+        let mut counted = table("counted", vec![column("id", "integer")]);
+        counted.partition_key = Some("RANGE (public.counted_rows(counted.*))".to_owned());
+        counted.depends_on = need();
+        counted.own_depends_on = need();
+        let mut desired = schema(vec![counted]);
+        desired.functions = vec![Function {
+            name: QualifiedName::new("public", "counted_rows"),
+            arguments: "item public.counted".to_owned(),
+            argument_types: "public.counted".to_owned(),
+            kind: RoutineKind::Function,
+            definition: "CREATE OR REPLACE FUNCTION public.counted_rows(item public.counted)\n RETURNS bigint\n \
+                         LANGUAGE sql\n IMMUTABLE\nBEGIN ATOMIC\n SELECT count(*) AS count\n    FROM \
+                         public.counted;\nEND\n"
+                .to_owned(),
+            depends_on: vec!["table public.counted".to_owned()],
+        }];
         let cycle = desired.render_sql().unwrap_err();
-        assert_eq!(cycle.objects, ["function public.counted_rows()", "table public.counted"]);
+        assert_eq!(cycle.objects, ["function public.counted_rows(public.counted)", "table public.counted"]);
         let message =
             SchemaDiff::new(schema(vec![]), desired).generate(&SchemaDiffOptions::default()).unwrap_err().to_string();
-        assert!(message.contains("function public.counted_rows() needs table public.counted needs"), "{message}");
+        assert!(message.contains("needs table public.counted needs"), "{message}");
     }
 
     #[test]

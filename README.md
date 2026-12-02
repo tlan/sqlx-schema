@@ -766,7 +766,11 @@ triggers, replica identity, row security, policies, partitioning, storage
 options) and views.
 Its module documentation lists what is not compared (privileges, ownership,
 comments, ...) and what it only compares by name (rules, statistics objects,
-aggregates, operators, ...).
+aggregates, operators, ...). A generated migration that drops an existing
+view, routine or type and creates it again keeps those at run time: it saves
+the object's owner, privileges (column privileges too) and comments just
+before the drop and applies them to the new object right after, in both
+directions.
 
 ## Schemas
 
@@ -828,7 +832,8 @@ schema with the changed database, and writes the difference as a new
 development migration (`up.pre.sql` and `down.pre.sql`), after running both
 on a fresh build. What is generated: new objects and columns, changed
 defaults and nullability, widened `varchar`/`numeric` types, enum labels
-added, removed or reordered, attributes added to composite types, identity
+added, removed or reordered, attributes of composite types added, dropped,
+reordered or retyped, identity
 and sequence options, and dropping and recreating views, functions,
 constraints, indexes, triggers and policies. What is left to you (listed in
 the report and at the end of the last up file): dropping tables, columns,
@@ -858,7 +863,29 @@ avoids long locks and what PostgreSQL only allows after a commit:
   `SET NOT NULL`, which the validated check spares its scan.
 
 Partitioned tables and partitions keep the plain statements, where
-PostgreSQL does not allow these. Removing or reordering enum labels rebuilds
+PostgreSQL does not allow these. A domain whose base type or collation
+changes, or that gets a check (not `NOT VALID`) or `NOT NULL` while a stored
+column holds it in a container (an array of it, a composite type or table
+row type with it, before or after the migration; PostgreSQL then refuses to
+change it in place), is rebuilt the way an enum is below, in that direction only
+(dropping a check works in place; adding it back in the down SQL then
+rebuilds). A composite type whose attributes change other than by adding
+some at the end (dropped, reordered or retyped: PostgreSQL cannot change an
+attribute's type while a column uses the type, and cannot reorder
+attributes) is rebuilt that way too, its values converted attribute by
+attribute, by name, through temporary casts (also in arrays, in domains over
+it and in composite types holding it). A dropped attribute's values are
+lost and a retyped one's are cast, which fails for a value that does not
+convert; the report's notes name them, and the migration's code step is the
+place to move or convert values that must be kept (an attribute renamed
+shows as dropped and added). Views and routines the migration creates or
+changes that read the type are created after the rebuild, and the down SQL
+drops them before rebuilding it back. What else the migration adds cannot be
+ordered around the rebuild, so a domain check or default, or a table's
+default, generated expression, constraint, index, trigger or policy that
+names the type itself (a `ROW(...)::type` value), or reads an attribute only
+one side has from what holds the type, or that calls such a new view or
+routine, leaves the type's change to you. Removing or reordering enum labels rebuilds
 the type at the end of the main changes: what uses it in a way that blocks
 a column's type change (on the tables with a column of the type: their
 views, policies, triggers, checks, exclusion constraints and indexes; on
@@ -868,13 +895,35 @@ tables; and foreign keys between its columns) is dropped, the columns move to th
 what was dropped is created again; what the later files add comes after the
 rebuild and needs none of this. Rows holding a removed label make it fail. The down SQL does the reverse, so labels a migration adds are removed
 by its down SQL the same way, and labels it removes are added back first.
-Domains, composite types and partitioned tables using the enum, functions
-using it or depending on its tables, and generated columns on those tables
-leave that to you. Materialized views the rebuild drops are created again
-with their data right away, in creation order, not in the refresh order of
-the end of a migration: one that reads another through a function may fail
-there, and stays filled even when it was created `WITH NO DATA`. The check
-of the generated migration shows it; edit the order by hand. `adopt` and `generate`
+Domains and composite types built on the enum (directly or through each
+other) are rebuilt with it: renamed aside, created again from their
+definitions, their columns moved through text. A partitioned table's column
+changes on all its partitions. Functions and procedures using any of these
+types or reading their tables are dropped and created again, with what uses
+them (other routines, views, column defaults, checks, indexes, triggers,
+policies), each after what it needs. On PostgreSQL 17 and later, generated
+columns on those tables or calling such a routine have their expressions set
+aside meanwhile (`SET EXPRESSION`), and one of the enum's type moves through
+a temporary cast; the version is the one of the server the starting schema
+is read from (for `sqlx-schema generate`, the scratch server), so use one of
+production's major version (SQL written for 17 fails on 16). A partition's
+own views, policies, triggers and readers count as its root table's.
+A table PostgreSQL cannot change in place (a partition key using the enum,
+a generated column before PostgreSQL 17 or of a domain built on it) is left
+to you, unless `generate --allow-table-rewrite`
+(`SchemaDiff::allow_table_rewrite`) rewrites it: the table and its
+partitions are renamed aside, created again, every row is copied (through
+text for the enum's columns), identity and owned sequences go on, then its
+constraints, indexes, triggers, policies, foreign keys (also those
+referencing it), owner, privileges and comments come back. The copy holds a
+lock that blocks all access to the table until the migration's file
+commits. A partition key using the enum, generated columns before
+PostgreSQL 17 (or of a domain built on the enum), and a domain whose check
+calls a rebuilt routine while an array or composite type holds it leave that
+to you; otherwise such a check or default is dropped and added again around
+the routine. Materialized views the rebuild drops come back empty and
+are refreshed once all are there, each after those it reads (also through a
+function); one that held no rows stays empty. `adopt` and `generate`
 keep to the schemas `[schema] schemas` names. A dropped column and an added one of the same type in
 the same table may be a rename (a rename keeps the data; drop and add lose
 it), so `generate` asks; for scripts, `--rename person.full_name=display_name`

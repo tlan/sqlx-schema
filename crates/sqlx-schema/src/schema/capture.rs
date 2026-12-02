@@ -1077,9 +1077,17 @@ impl Capture {
         // apart (`parts`): they are created after every relation, and a
         // function they use (which may itself need the table) cannot change
         // under them.
+        // Before PostgreSQL 15 a generated column's expression records what
+        // it needs on the column (`pg_class` with the column's number,
+        // automatic) rather than on its `pg_attrdef` row: read as the latter.
         let query =
             "SELECT classid::regclass::text, objid::int8, refclassid::regclass::text, refobjid::int8, false, false
                      FROM pg_depend WHERE deptype = 'n'
+                     UNION ALL
+                     SELECT 'pg_attrdef', ad.oid::int8, d.refclassid::regclass::text, d.refobjid::int8, false, false
+                     FROM pg_depend d
+                     JOIN pg_attrdef ad ON ad.adrelid = d.objid AND ad.adnum = d.objsubid
+                     WHERE d.classid = 'pg_class'::regclass AND d.objsubid <> 0 AND d.deptype = 'a'
                      UNION ALL
                      SELECT 'pg_class', part.relation::int8, d.refclassid::regclass::text, d.refobjid::int8,
                             part.created_later, true

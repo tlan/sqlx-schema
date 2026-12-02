@@ -70,6 +70,10 @@ ALTER TABLE shop.customer ENABLE ROW LEVEL SECURITY;
 CREATE POLICY own_rows ON shop.customer USING (true);
 "#;
 
+/// Cases left to a person only before PostgreSQL 17, which can set a
+/// generated column's expression aside (`ALTER COLUMN ... SET EXPRESSION`).
+const MANUAL_BEFORE_17: &str = "(left to a person before PostgreSQL 17)";
+
 /// A change made by hand to [`SHOP`].
 /// Splits a case's change into parts that commit one after the other.
 const COMMIT_HERE: &str = "-- commit here\n";
@@ -388,6 +392,460 @@ const CASES: &[Case] = &[
         manual: false,
     },
     Case {
+        name: "remove an enum label of a domain over it, and of a domain over that domain, used by columns",
+        setup: "CREATE TYPE shop.level AS ENUM ('a', 'b', 'c');
+                CREATE DOMAIN shop.known_level AS shop.level NOT NULL CONSTRAINT not_c CHECK (VALUE <> 'c') DEFAULT 'a';
+                CREATE DOMAIN shop.top_level AS shop.known_level CONSTRAINT only_a CHECK (VALUE::shop.level = 'a');
+                CREATE TABLE shop.rated (id int PRIMARY KEY, lv shop.known_level, top shop.top_level,
+                    history shop.known_level[] NOT NULL DEFAULT '{}');
+                CREATE VIEW shop.rated_a AS SELECT id FROM shop.rated WHERE lv::shop.level = 'a';
+                INSERT INTO shop.rated VALUES (1, 'a', 'a', '{a}');",
+        renames: &[],
+        change: "DROP VIEW shop.rated_a;
+                 ALTER TYPE shop.level RENAME TO level_before;
+                 ALTER DOMAIN shop.known_level RENAME TO known_level_before;
+                 ALTER DOMAIN shop.top_level RENAME TO top_level_before;
+                 CREATE TYPE shop.level AS ENUM ('a', 'c');
+                 CREATE DOMAIN shop.known_level AS shop.level NOT NULL CONSTRAINT not_c CHECK (VALUE <> 'c') DEFAULT 'a';
+                 CREATE DOMAIN shop.top_level AS shop.known_level CONSTRAINT only_a CHECK (VALUE::shop.level = 'a');
+                 ALTER TABLE shop.rated ALTER COLUMN lv TYPE shop.known_level USING lv::text::shop.known_level,
+                     ALTER COLUMN top TYPE shop.top_level USING top::text::shop.top_level,
+                     ALTER COLUMN history DROP DEFAULT,
+                     ALTER COLUMN history TYPE shop.known_level[] USING history::text::shop.known_level[],
+                     ALTER COLUMN history SET DEFAULT '{}';
+                 DROP DOMAIN shop.top_level_before;
+                 DROP DOMAIN shop.known_level_before;
+                 DROP TYPE shop.level_before;
+                 CREATE VIEW shop.rated_a AS SELECT id FROM shop.rated WHERE lv::shop.level = 'a';",
+        manual: false,
+    },
+    Case {
+        name: "remove an enum label of a composite type's attribute, used by a column and an array column",
+        setup: "CREATE TYPE shop.level AS ENUM ('a', 'b', 'c');
+                CREATE TYPE shop.grading AS (lv shop.level, points int);
+                CREATE TABLE shop.exam (id int PRIMARY KEY, grade shop.grading, retries shop.grading[]);
+                INSERT INTO shop.exam VALUES (1, ROW('a', 3), ARRAY[ROW('c', 1)::shop.grading]);",
+        renames: &[],
+        change: "ALTER TYPE shop.level RENAME TO level_before;
+                 ALTER TYPE shop.grading RENAME TO grading_before;
+                 CREATE TYPE shop.level AS ENUM ('a', 'c');
+                 CREATE TYPE shop.grading AS (lv shop.level, points int);
+                 ALTER TABLE shop.exam ALTER COLUMN grade TYPE shop.grading USING grade::text::shop.grading,
+                     ALTER COLUMN retries TYPE shop.grading[] USING retries::text::shop.grading[];
+                 DROP TYPE shop.grading_before;
+                 DROP TYPE shop.level_before;",
+        manual: false,
+    },
+    Case {
+        name: "remove an enum label of a partitioned table's column outside the partition key",
+        setup: "CREATE TYPE shop.level AS ENUM ('a', 'b', 'c');
+                CREATE TABLE shop.ledger (id int NOT NULL, lv shop.level, PRIMARY KEY (id)) PARTITION BY RANGE (id);
+                CREATE TABLE shop.ledger_low PARTITION OF shop.ledger FOR VALUES FROM (0) TO (100);
+                CREATE INDEX ledger_lv ON shop.ledger (lv);
+                INSERT INTO shop.ledger VALUES (1, 'c');",
+        renames: &[],
+        change: "ALTER TYPE shop.level RENAME TO level_before;
+                 CREATE TYPE shop.level AS ENUM ('a', 'c');
+                 ALTER TABLE shop.ledger ALTER COLUMN lv TYPE shop.level USING lv::text::shop.level;
+                 DROP TYPE shop.level_before;",
+        manual: false,
+    },
+    Case {
+        name: "remove an enum label of a partition key column (left to a person)",
+        setup: "CREATE TYPE shop.level AS ENUM ('a', 'b', 'c');
+                CREATE TABLE shop.by_level (lv shop.level) PARTITION BY LIST (lv);
+                CREATE TABLE shop.by_level_a PARTITION OF shop.by_level FOR VALUES IN ('a');",
+        renames: &[],
+        change: "DROP TABLE shop.by_level;
+                 ALTER TYPE shop.level RENAME TO level_before;
+                 CREATE TYPE shop.level AS ENUM ('a', 'c');
+                 DROP TYPE shop.level_before;
+                 CREATE TABLE shop.by_level (lv shop.level) PARTITION BY LIST (lv);
+                 CREATE TABLE shop.by_level_a PARTITION OF shop.by_level FOR VALUES IN ('a');",
+        manual: true,
+    },
+    Case {
+        name: "remove an enum label of a function's parameter and result used by a check, a default, an index and a view",
+        setup: "CREATE TYPE shop.level AS ENUM ('a', 'b', 'c');
+                CREATE FUNCTION shop.next_level(l shop.level) RETURNS shop.level LANGUAGE sql IMMUTABLE
+                    AS $$SELECT CASE WHEN l = 'a' THEN 'c'::shop.level ELSE l END$$;
+                CREATE FUNCTION shop.rank_of(l shop.level) RETURNS int LANGUAGE sql IMMUTABLE
+                    AS $$SELECT CASE WHEN l = 'a' THEN 1 ELSE 2 END$$;
+                CREATE TABLE shop.step (id int PRIMARY KEY, lv shop.level NOT NULL DEFAULT shop.next_level('a'));
+                CREATE TABLE shop.score (points int CHECK (points >= shop.rank_of('a')),
+                    lv_rank int DEFAULT shop.rank_of('c'));
+                CREATE INDEX step_rank ON shop.step (shop.rank_of(lv));
+                CREATE VIEW shop.step_ranks AS SELECT id, shop.rank_of(lv) AS rank FROM shop.step;
+                INSERT INTO shop.step VALUES (1, 'c');",
+        renames: &[],
+        change: "DROP VIEW shop.step_ranks;
+                 DROP INDEX shop.step_rank;
+                 ALTER TABLE shop.score DROP CONSTRAINT score_points_check, ALTER COLUMN lv_rank DROP DEFAULT;
+                 ALTER TABLE shop.step ALTER COLUMN lv DROP DEFAULT;
+                 DROP FUNCTION shop.next_level(shop.level), shop.rank_of(shop.level);
+                 ALTER TYPE shop.level RENAME TO level_before;
+                 CREATE TYPE shop.level AS ENUM ('a', 'c');
+                 ALTER TABLE shop.step ALTER COLUMN lv TYPE shop.level USING lv::text::shop.level;
+                 DROP TYPE shop.level_before;
+                 CREATE FUNCTION shop.next_level(l shop.level) RETURNS shop.level LANGUAGE sql IMMUTABLE
+                     AS $$SELECT CASE WHEN l = 'a' THEN 'c'::shop.level ELSE l END$$;
+                 CREATE FUNCTION shop.rank_of(l shop.level) RETURNS int LANGUAGE sql IMMUTABLE
+                     AS $$SELECT CASE WHEN l = 'a' THEN 1 ELSE 2 END$$;
+                 ALTER TABLE shop.step ALTER COLUMN lv SET DEFAULT shop.next_level('a');
+                 ALTER TABLE shop.score ADD CONSTRAINT score_points_check CHECK (points >= shop.rank_of('a')),
+                     ALTER COLUMN lv_rank SET DEFAULT shop.rank_of('c');
+                 CREATE INDEX step_rank ON shop.step (shop.rank_of(lv));
+                 CREATE VIEW shop.step_ranks AS SELECT id, shop.rank_of(lv) AS rank FROM shop.step;",
+        manual: false,
+    },
+    Case {
+        name: "remove an enum label of a table atomic functions read, used by a policy, a function and a materialized view",
+        setup: "CREATE TYPE shop.level AS ENUM ('a', 'b', 'c');
+                CREATE TABLE shop.member (id int PRIMARY KEY, lv shop.level NOT NULL);
+                CREATE FUNCTION shop.members_at(l shop.level) RETURNS bigint LANGUAGE sql STABLE
+                    BEGIN ATOMIC SELECT count(*) FROM shop.member WHERE member.lv = l; END;
+                CREATE FUNCTION shop.has_c_members() RETURNS boolean LANGUAGE sql STABLE
+                    BEGIN ATOMIC SELECT shop.members_at('c') > 0; END;
+                CREATE TABLE shop.board (id int);
+                ALTER TABLE shop.board ENABLE ROW LEVEL SECURITY;
+                CREATE POLICY board_c ON shop.board USING (shop.has_c_members());
+                CREATE MATERIALIZED VIEW shop.member_counts AS SELECT shop.members_at('a') AS a_count;
+                INSERT INTO shop.member VALUES (1, 'c');",
+        renames: &[],
+        change: "DROP MATERIALIZED VIEW shop.member_counts;
+                 DROP POLICY board_c ON shop.board;
+                 DROP FUNCTION shop.has_c_members(), shop.members_at(shop.level);
+                 ALTER TYPE shop.level RENAME TO level_before;
+                 CREATE TYPE shop.level AS ENUM ('a', 'c');
+                 ALTER TABLE shop.member ALTER COLUMN lv TYPE shop.level USING lv::text::shop.level;
+                 DROP TYPE shop.level_before;
+                 CREATE FUNCTION shop.members_at(l shop.level) RETURNS bigint LANGUAGE sql STABLE
+                     BEGIN ATOMIC SELECT count(*) FROM shop.member WHERE member.lv = l; END;
+                 CREATE FUNCTION shop.has_c_members() RETURNS boolean LANGUAGE sql STABLE
+                     BEGIN ATOMIC SELECT shop.members_at('c') > 0; END;
+                 CREATE POLICY board_c ON shop.board USING (shop.has_c_members());
+                 CREATE MATERIALIZED VIEW shop.member_counts AS SELECT shop.members_at('a') AS a_count;",
+        manual: false,
+    },
+    Case {
+        name: "remove an enum label of a domain a function takes",
+        setup: "CREATE TYPE shop.level AS ENUM ('a', 'b', 'c');
+                CREATE DOMAIN shop.known_level AS shop.level NOT NULL;
+                CREATE FUNCTION shop.describe(l shop.known_level) RETURNS text LANGUAGE sql IMMUTABLE
+                    AS $$SELECT l::text$$;",
+        renames: &[],
+        change: "DROP FUNCTION shop.describe(shop.known_level);
+                 ALTER TYPE shop.level RENAME TO level_before;
+                 ALTER DOMAIN shop.known_level RENAME TO known_level_before;
+                 CREATE TYPE shop.level AS ENUM ('a', 'c');
+                 CREATE DOMAIN shop.known_level AS shop.level NOT NULL;
+                 DROP DOMAIN shop.known_level_before;
+                 DROP TYPE shop.level_before;
+                 CREATE FUNCTION shop.describe(l shop.known_level) RETURNS text LANGUAGE sql IMMUTABLE
+                     AS $$SELECT l::text$$;",
+        manual: false,
+    },
+    Case {
+        name: "remove an enum label of a function a generated column calls (left to a person before PostgreSQL 17)",
+        setup: "CREATE TYPE shop.level AS ENUM ('a', 'b', 'c');
+                CREATE FUNCTION shop.rank_of(l shop.level) RETURNS int LANGUAGE sql IMMUTABLE
+                    AS $$SELECT CASE WHEN l = 'a' THEN 1 ELSE 2 END$$;
+                CREATE TABLE shop.ranked (code text, rank int GENERATED ALWAYS AS (shop.rank_of('a')) STORED);",
+        renames: &[],
+        change: "ALTER TABLE shop.ranked DROP COLUMN rank;
+                 DROP FUNCTION shop.rank_of(shop.level);
+                 ALTER TYPE shop.level RENAME TO level_before;
+                 CREATE TYPE shop.level AS ENUM ('a', 'c');
+                 DROP TYPE shop.level_before;
+                 CREATE FUNCTION shop.rank_of(l shop.level) RETURNS int LANGUAGE sql IMMUTABLE
+                     AS $$SELECT CASE WHEN l = 'a' THEN 1 ELSE 2 END$$;
+                 ALTER TABLE shop.ranked ADD COLUMN rank int GENERATED ALWAYS AS (shop.rank_of('a')) STORED;",
+        manual: true,
+    },
+    Case {
+        name: "remove an enum label of a generated column of the enum (left to a person before PostgreSQL 17)",
+        setup: "CREATE TYPE shop.level AS ENUM ('a', 'b', 'c');
+                CREATE TABLE shop.flagged (id int, flag shop.level
+                    GENERATED ALWAYS AS (CASE WHEN id > 0 THEN 'a'::shop.level ELSE 'c'::shop.level END) STORED);
+                INSERT INTO shop.flagged (id) VALUES (1), (-1);",
+        renames: &[],
+        change: "ALTER TABLE shop.flagged DROP COLUMN flag;
+                 ALTER TYPE shop.level RENAME TO level_before;
+                 CREATE TYPE shop.level AS ENUM ('a', 'c');
+                 DROP TYPE shop.level_before;
+                 ALTER TABLE shop.flagged ADD COLUMN flag shop.level
+                     GENERATED ALWAYS AS (CASE WHEN id > 0 THEN 'a'::shop.level ELSE 'c'::shop.level END) STORED;",
+        manual: true,
+    },
+    Case {
+        name: "remove an enum label of a partitioned table whose partition has its own view, policy, trigger and readers",
+        setup: "CREATE TYPE shop.level AS ENUM ('a', 'b', 'c');
+                CREATE TABLE shop.event (id int NOT NULL, lv shop.level) PARTITION BY RANGE (id);
+                CREATE TABLE shop.event_low PARTITION OF shop.event FOR VALUES FROM (0) TO (100);
+                CREATE INDEX event_lv ON shop.event (lv);
+                CREATE FUNCTION shop.event_changed() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NEW; END$$;
+                CREATE TRIGGER event_all BEFORE UPDATE ON shop.event FOR EACH ROW EXECUTE FUNCTION shop.event_changed();
+                CREATE TRIGGER event_low_lv BEFORE UPDATE ON shop.event_low FOR EACH ROW
+                    WHEN (OLD.lv IS DISTINCT FROM NEW.lv) EXECUTE FUNCTION shop.event_changed();
+                CREATE VIEW shop.low_levels AS SELECT lv FROM shop.event_low;
+                ALTER TABLE shop.event_low ENABLE ROW LEVEL SECURITY;
+                CREATE POLICY event_low_known ON shop.event_low USING (lv IS NOT NULL);
+                CREATE FUNCTION shop.low_count() RETURNS bigint LANGUAGE sql STABLE
+                    BEGIN ATOMIC SELECT count(*) FROM shop.event_low WHERE event_low.lv IS NOT NULL; END;
+                CREATE TABLE shop.notice (id int);
+                ALTER TABLE shop.notice ENABLE ROW LEVEL SECURITY;
+                CREATE POLICY notice_low ON shop.notice USING (EXISTS (SELECT 1 FROM shop.event_low e WHERE e.lv IS NOT NULL));
+                INSERT INTO shop.event VALUES (1, 'c');",
+        renames: &[],
+        change: "DROP VIEW shop.low_levels;
+                 DROP POLICY event_low_known ON shop.event_low;
+                 DROP POLICY notice_low ON shop.notice;
+                 DROP TRIGGER event_low_lv ON shop.event_low;
+                 DROP FUNCTION shop.low_count();
+                 ALTER TYPE shop.level RENAME TO level_before;
+                 CREATE TYPE shop.level AS ENUM ('a', 'c');
+                 ALTER TABLE shop.event ALTER COLUMN lv TYPE shop.level USING lv::text::shop.level;
+                 DROP TYPE shop.level_before;
+                 CREATE TRIGGER event_low_lv BEFORE UPDATE ON shop.event_low FOR EACH ROW
+                     WHEN (OLD.lv IS DISTINCT FROM NEW.lv) EXECUTE FUNCTION shop.event_changed();
+                 CREATE VIEW shop.low_levels AS SELECT lv FROM shop.event_low;
+                 CREATE POLICY event_low_known ON shop.event_low USING (lv IS NOT NULL);
+                 CREATE FUNCTION shop.low_count() RETURNS bigint LANGUAGE sql STABLE
+                     BEGIN ATOMIC SELECT count(*) FROM shop.event_low WHERE event_low.lv IS NOT NULL; END;
+                 CREATE POLICY notice_low ON shop.notice USING (EXISTS (SELECT 1 FROM shop.event_low e WHERE e.lv IS NOT NULL));",
+        manual: false,
+    },
+    Case {
+        name: "remove an enum label of a sub-partition key column (left to a person)",
+        setup: "CREATE TYPE shop.level AS ENUM ('a', 'b', 'c');
+                CREATE TABLE shop.tiered (id int NOT NULL, lv shop.level) PARTITION BY RANGE (id);
+                CREATE TABLE shop.tiered_low PARTITION OF shop.tiered FOR VALUES FROM (0) TO (100) PARTITION BY LIST (lv);
+                CREATE TABLE shop.tiered_low_a PARTITION OF shop.tiered_low FOR VALUES IN ('a');",
+        renames: &[],
+        change: "DROP TABLE shop.tiered;
+                 ALTER TYPE shop.level RENAME TO level_before;
+                 CREATE TYPE shop.level AS ENUM ('a', 'c');
+                 DROP TYPE shop.level_before;
+                 CREATE TABLE shop.tiered (id int NOT NULL, lv shop.level) PARTITION BY RANGE (id);
+                 CREATE TABLE shop.tiered_low PARTITION OF shop.tiered FOR VALUES FROM (0) TO (100) PARTITION BY LIST (lv);
+                 CREATE TABLE shop.tiered_low_a PARTITION OF shop.tiered_low FOR VALUES IN ('a');",
+        manual: true,
+    },
+    Case {
+        name: "remove an enum label used by an index of a materialized view over another table",
+        setup: "CREATE TYPE shop.level AS ENUM ('a', 'b', 'c');
+                CREATE FUNCTION shop.level_rank(label text) RETURNS int LANGUAGE sql IMMUTABLE
+                    BEGIN ATOMIC SELECT CASE WHEN label::shop.level = 'a' THEN 1 ELSE 2 END; END;
+                CREATE TABLE shop.labelled (label text);
+                INSERT INTO shop.labelled VALUES ('a'), ('c');
+                CREATE MATERIALIZED VIEW shop.label_list AS SELECT label FROM shop.labelled;
+                CREATE INDEX label_list_rank ON shop.label_list (shop.level_rank(label));",
+        renames: &[],
+        change: "DROP MATERIALIZED VIEW shop.label_list;
+                 DROP FUNCTION shop.level_rank(text);
+                 ALTER TYPE shop.level RENAME TO level_before;
+                 CREATE TYPE shop.level AS ENUM ('a', 'c');
+                 DROP TYPE shop.level_before;
+                 CREATE FUNCTION shop.level_rank(label text) RETURNS int LANGUAGE sql IMMUTABLE
+                     BEGIN ATOMIC SELECT CASE WHEN label::shop.level = 'a' THEN 1 ELSE 2 END; END;
+                 CREATE MATERIALIZED VIEW shop.label_list AS SELECT label FROM shop.labelled;
+                 CREATE INDEX label_list_rank ON shop.label_list (shop.level_rank(label));",
+        manual: false,
+    },
+    Case {
+        name: "add a check and NOT NULL to a domain an array column and a composite type hold",
+        setup: "CREATE DOMAIN shop.quantity AS int;
+                CREATE TYPE shop.line AS (sku text, qty shop.quantity);
+                CREATE TABLE shop.basket (id int PRIMARY KEY, counts shop.quantity[], first_line shop.line, total shop.quantity);
+                INSERT INTO shop.basket VALUES (1, '{1,2}', ROW('x', 3), 4);",
+        renames: &[],
+        change: "ALTER TABLE shop.basket RENAME TO basket_before;
+                 CREATE DOMAIN shop.quantity_new AS int NOT NULL CONSTRAINT quantity_positive CHECK (VALUE > 0);
+                 ALTER TYPE shop.line RENAME TO line_before;
+                 CREATE TYPE shop.line AS (sku text, qty shop.quantity_new);
+                 CREATE TABLE shop.basket (id int PRIMARY KEY, counts shop.quantity_new[], first_line shop.line,
+                     total shop.quantity_new);
+                 INSERT INTO shop.basket SELECT id, counts::text::shop.quantity_new[], first_line::text::shop.line,
+                     total::int FROM shop.basket_before;
+                 DROP TABLE shop.basket_before;
+                 DROP TYPE shop.line_before;
+                 DROP DOMAIN shop.quantity;
+                 ALTER DOMAIN shop.quantity_new RENAME TO quantity;",
+        manual: false,
+    },
+    Case {
+        name: "change a domain's base type, with a column, an array column and a view using it",
+        setup: "CREATE DOMAIN shop.amount AS int CONSTRAINT amount_positive CHECK (VALUE > 0);
+                CREATE TABLE shop.invoice (id int PRIMARY KEY, amount shop.amount, history shop.amount[]);
+                CREATE VIEW shop.big_invoices AS SELECT id FROM shop.invoice WHERE amount > 100;
+                INSERT INTO shop.invoice VALUES (1, 150, '{10,20}');",
+        renames: &[],
+        change: "DROP VIEW shop.big_invoices;
+                 ALTER DOMAIN shop.amount RENAME TO amount_before;
+                 CREATE DOMAIN shop.amount AS bigint CONSTRAINT amount_positive CHECK (VALUE > 0);
+                 ALTER TABLE shop.invoice ALTER COLUMN amount TYPE shop.amount USING amount::text::shop.amount,
+                     ALTER COLUMN history TYPE shop.amount[] USING history::text::shop.amount[];
+                 DROP DOMAIN shop.amount_before;
+                 CREATE VIEW shop.big_invoices AS SELECT id FROM shop.invoice WHERE amount > 100;",
+        manual: false,
+    },
+    Case {
+        name: "drop a check of a domain an array column holds (the down SQL rebuilds it)",
+        setup: "CREATE DOMAIN shop.rating AS int CONSTRAINT rating_range CHECK (VALUE BETWEEN 1 AND 5);
+                CREATE TABLE shop.review (id int PRIMARY KEY, ratings shop.rating[]);
+                INSERT INTO shop.review VALUES (1, '{1,5}');",
+        renames: &[],
+        change: "ALTER DOMAIN shop.rating DROP CONSTRAINT rating_range;",
+        manual: false,
+    },
+    Case {
+        name: "remove an enum label of a function a domain's check and default call",
+        setup: "CREATE TYPE shop.level AS ENUM ('a', 'b', 'c');
+                CREATE FUNCTION shop.limit_for(l shop.level) RETURNS int LANGUAGE sql IMMUTABLE
+                    AS $$SELECT CASE WHEN l = 'a' THEN 10 ELSE 20 END$$;
+                CREATE DOMAIN shop.score AS int DEFAULT shop.limit_for('a')
+                    CONSTRAINT score_limit CHECK (VALUE <= shop.limit_for('c'));
+                CREATE TABLE shop.result (id int PRIMARY KEY, points shop.score);
+                INSERT INTO shop.result VALUES (1, 15);",
+        renames: &[],
+        change: "ALTER DOMAIN shop.score DROP CONSTRAINT score_limit;
+                 ALTER DOMAIN shop.score DROP DEFAULT;
+                 DROP FUNCTION shop.limit_for(shop.level);
+                 ALTER TYPE shop.level RENAME TO level_before;
+                 CREATE TYPE shop.level AS ENUM ('a', 'c');
+                 DROP TYPE shop.level_before;
+                 CREATE FUNCTION shop.limit_for(l shop.level) RETURNS int LANGUAGE sql IMMUTABLE
+                     AS $$SELECT CASE WHEN l = 'a' THEN 10 ELSE 20 END$$;
+                 ALTER DOMAIN shop.score SET DEFAULT shop.limit_for('a');
+                 ALTER DOMAIN shop.score ADD CONSTRAINT score_limit CHECK (VALUE <= shop.limit_for('c'));",
+        manual: false,
+    },
+    Case {
+        name: "add a check to a domain and a table with an array column of it in the same migration",
+        setup: "CREATE DOMAIN shop.weight AS int;",
+        renames: &[],
+        change: "ALTER DOMAIN shop.weight ADD CONSTRAINT weight_positive CHECK (VALUE > 0);
+                 CREATE TABLE shop.parcel (id int PRIMARY KEY, weights shop.weight[]);",
+        manual: false,
+    },
+    Case {
+        name: "add a NOT VALID check to a domain an array column holds, with a row it refuses",
+        setup: "CREATE DOMAIN shop.offset AS int;
+                CREATE TABLE shop.shift (id int PRIMARY KEY, offsets shop.offset[]);
+                INSERT INTO shop.shift VALUES (1, ARRAY[-1]);",
+        renames: &[],
+        change: "ALTER DOMAIN shop.offset ADD CONSTRAINT offset_positive CHECK (VALUE > 0) NOT VALID;",
+        manual: false,
+    },
+    Case {
+        name: "add a check to a domain a table's row type holds, used as a column (left to a person)",
+        setup: "CREATE DOMAIN shop.grams AS int;
+                CREATE TABLE shop.ingredient (name text, amount shop.grams);
+                CREATE TABLE shop.recipe (id int PRIMARY KEY, main shop.ingredient);",
+        renames: &[],
+        change: "DROP TABLE shop.recipe, shop.ingredient;
+                 ALTER DOMAIN shop.grams ADD CONSTRAINT grams_positive CHECK (VALUE > 0);
+                 CREATE TABLE shop.ingredient (name text, amount shop.grams);
+                 CREATE TABLE shop.recipe (id int PRIMARY KEY, main shop.ingredient);",
+        manual: true,
+    },
+    Case {
+        name: "add a check to a domain a materialized view stores an array of",
+        setup: "CREATE DOMAIN shop.minutes AS int;
+                CREATE TABLE shop.call (id int PRIMARY KEY, length shop.minutes);
+                INSERT INTO shop.call VALUES (1, 5);
+                CREATE MATERIALIZED VIEW shop.call_lengths AS SELECT ARRAY[length] AS lengths FROM shop.call;",
+        renames: &[],
+        change: "DROP MATERIALIZED VIEW shop.call_lengths;
+                 ALTER DOMAIN shop.minutes ADD CONSTRAINT minutes_positive CHECK (VALUE > 0);
+                 CREATE MATERIALIZED VIEW shop.call_lengths AS SELECT ARRAY[length] AS lengths FROM shop.call;",
+        manual: false,
+    },
+    Case {
+        name: "remove an enum label of a table whose row type a stored composite type holds (left to a person)",
+        setup: "CREATE TYPE shop.level AS ENUM ('a', 'b', 'c');
+                CREATE TABLE shop.badge_kind (lv shop.level);
+                CREATE TYPE shop.award AS (kind shop.badge_kind, year int);
+                CREATE TABLE shop.winner (id int PRIMARY KEY, award shop.award);",
+        renames: &[],
+        change: "DROP TABLE shop.winner;
+                 DROP TYPE shop.award;
+                 DROP TABLE shop.badge_kind;
+                 ALTER TYPE shop.level RENAME TO level_before;
+                 CREATE TYPE shop.level AS ENUM ('a', 'c');
+                 DROP TYPE shop.level_before;
+                 CREATE TABLE shop.badge_kind (lv shop.level);
+                 CREATE TYPE shop.award AS (kind shop.badge_kind, year int);
+                 CREATE TABLE shop.winner (id int PRIMARY KEY, award shop.award);",
+        manual: true,
+    },
+    Case {
+        name: "remove an enum label of a table whose row type a stored domain is over (left to a person)",
+        setup: "CREATE TYPE shop.level AS ENUM ('a', 'b', 'c');
+                CREATE TABLE shop.tier_row (lv shop.level);
+                CREATE DOMAIN shop.tier_value AS shop.tier_row;
+                CREATE TABLE shop.holder (id int PRIMARY KEY, tier shop.tier_value);",
+        renames: &[],
+        change: "DROP TABLE shop.holder;
+                 DROP DOMAIN shop.tier_value;
+                 DROP TABLE shop.tier_row;
+                 ALTER TYPE shop.level RENAME TO level_before;
+                 CREATE TYPE shop.level AS ENUM ('a', 'c');
+                 DROP TYPE shop.level_before;
+                 CREATE TABLE shop.tier_row (lv shop.level);
+                 CREATE DOMAIN shop.tier_value AS shop.tier_row;
+                 CREATE TABLE shop.holder (id int PRIMARY KEY, tier shop.tier_value);",
+        manual: true,
+    },
+    Case {
+        name: "add a check to a domain a materialized view stores an array of a domain over",
+        setup: "CREATE DOMAIN shop.cents AS int;
+                CREATE DOMAIN shop.price_cents AS shop.cents;
+                CREATE TABLE shop.priced (id int PRIMARY KEY, amount int);
+                INSERT INTO shop.priced VALUES (1, 5);
+                CREATE MATERIALIZED VIEW shop.price_lists AS SELECT ARRAY[amount::shop.price_cents] AS prices FROM shop.priced;",
+        renames: &[],
+        change: "DROP MATERIALIZED VIEW shop.price_lists;
+                 ALTER DOMAIN shop.cents ADD CONSTRAINT cents_positive CHECK (VALUE > 0);
+                 CREATE MATERIALIZED VIEW shop.price_lists AS SELECT ARRAY[amount::shop.price_cents] AS prices FROM shop.priced;",
+        manual: false,
+    },
+    Case {
+        name: "add NOT NULL and a NOT VALID check to a domain an array column holds, with a row the check refuses",
+        setup: "CREATE DOMAIN shop.delta AS int;
+                CREATE TABLE shop.change_log (id int PRIMARY KEY, deltas shop.delta[]);
+                INSERT INTO shop.change_log VALUES (1, ARRAY[-3]);",
+        renames: &[],
+        change: "ALTER TABLE shop.change_log RENAME TO change_log_before;
+                 ALTER DOMAIN shop.delta RENAME TO delta_before;
+                 CREATE DOMAIN shop.delta AS int NOT NULL;
+                 CREATE TABLE shop.change_log (id int PRIMARY KEY, deltas shop.delta[]);
+                 INSERT INTO shop.change_log SELECT id, deltas::text::shop.delta[] FROM shop.change_log_before;
+                 DROP TABLE shop.change_log_before;
+                 DROP DOMAIN shop.delta_before;
+                 ALTER DOMAIN shop.delta ADD CONSTRAINT delta_positive CHECK (VALUE > 0) NOT VALID;",
+        manual: false,
+    },
+    Case {
+        name: "remove an enum label of a table materialized views read, one through a function reading the other",
+        setup: "CREATE TYPE shop.level AS ENUM ('a', 'b', 'c');
+                CREATE TABLE shop.grade (id int PRIMARY KEY, level shop.level NOT NULL);
+                CREATE MATERIALIZED VIEW shop.b_counts AS SELECT level, count(*) AS n FROM shop.grade GROUP BY level;
+                CREATE FUNCTION shop.counted() RETURNS bigint LANGUAGE sql STABLE AS 'SELECT count(*) FROM shop.b_counts';
+                CREATE MATERIALIZED VIEW shop.a_totals AS SELECT level, shop.counted() AS counted FROM shop.grade;
+                CREATE MATERIALIZED VIEW shop.c_empty AS SELECT level FROM shop.grade WITH NO DATA;",
+        renames: &[],
+        change: "ALTER TYPE shop.level RENAME TO level_before;
+                 DROP MATERIALIZED VIEW shop.a_totals, shop.b_counts, shop.c_empty;
+                 CREATE TYPE shop.level AS ENUM ('a', 'b');
+                 ALTER TABLE shop.grade ALTER COLUMN level TYPE shop.level USING level::text::shop.level;
+                 DROP TYPE shop.level_before;
+                 CREATE MATERIALIZED VIEW shop.b_counts AS SELECT level, count(*) AS n FROM shop.grade GROUP BY level;
+                 CREATE MATERIALIZED VIEW shop.a_totals AS SELECT level, shop.counted() AS counted FROM shop.grade;
+                 CREATE MATERIALIZED VIEW shop.c_empty AS SELECT level FROM shop.grade WITH NO DATA;",
+        manual: false,
+    },
+    Case {
         name: "remove an enum label used by a foreign key between its columns and by casts on another table",
         setup: "CREATE TYPE shop.level AS ENUM ('a', 'b', 'c');
                 CREATE TABLE shop.tier (level shop.level PRIMARY KEY);
@@ -483,7 +941,7 @@ const CASES: &[Case] = &[
         manual: false,
     },
     Case {
-        name: "remove an enum label of a table with a generated column (left to a person)",
+        name: "remove an enum label of a table with a generated column (left to a person before PostgreSQL 17)",
         setup: "CREATE TYPE shop.level AS ENUM ('a', 'b', 'c');
                 CREATE TABLE shop.counted (lv shop.level,
                     n int GENERATED ALWAYS AS (CASE WHEN lv IS NULL THEN 0 ELSE 1 END) STORED);",
@@ -588,6 +1046,223 @@ const CASES: &[Case] = &[
         renames: &[],
         change: "ALTER TYPE shop.address ADD ATTRIBUTE country text;",
         manual: false,
+    },
+    Case {
+        name: "reorder, drop, widen and retype attributes of a composite type columns, arrays, a domain, a nested \
+               composite type, a view and a function use",
+        setup: "CREATE TYPE shop.dims AS (width int, height int, unit varchar(10), note text);
+                CREATE TYPE shop.parcel AS (size shop.dims, weight int);
+                CREATE DOMAIN shop.sized AS shop.dims CHECK ((VALUE).width > 0);
+                CREATE TABLE shop.shipment (id int PRIMARY KEY, size shop.dims, sizes shop.dims[],
+                    parcel shop.parcel, boxed shop.sized, boxes shop.sized[]);
+                INSERT INTO shop.shipment VALUES (1, ROW(1, 2, 'cm', 'a'), ARRAY[ROW(3, 4, 'mm', NULL)::shop.dims, NULL],
+                    ROW(ROW(5, 6, 'm', 'b'), 7), ROW(8, 9, 'cm', NULL), ARRAY[ROW(10, 11, NULL, NULL)]::shop.sized[]),
+                    (2, NULL, NULL, NULL, NULL, NULL);
+                CREATE VIEW shop.shipment_widths AS SELECT id, (size).width, (parcel).size FROM shop.shipment;
+                CREATE FUNCTION shop.area(value shop.dims) RETURNS bigint LANGUAGE sql IMMUTABLE
+                    AS 'SELECT ($1).width * ($1).height';",
+        renames: &[],
+        change: "DROP VIEW shop.shipment_widths;
+                 DROP FUNCTION shop.area(shop.dims);
+                 DROP TABLE shop.shipment;
+                 DROP DOMAIN shop.sized;
+                 DROP TYPE shop.parcel;
+                 DROP TYPE shop.dims;
+                 CREATE TYPE shop.dims AS (unit text, height bigint, width int, depth int);
+                 CREATE TYPE shop.parcel AS (size shop.dims, weight int);
+                 CREATE DOMAIN shop.sized AS shop.dims CHECK ((VALUE).width > 0);
+                 CREATE TABLE shop.shipment (id int PRIMARY KEY, size shop.dims, sizes shop.dims[],
+                     parcel shop.parcel, boxed shop.sized, boxes shop.sized[]);
+                 CREATE VIEW shop.shipment_widths AS SELECT id, (size).width, (parcel).size FROM shop.shipment;
+                 CREATE FUNCTION shop.area(value shop.dims) RETURNS bigint LANGUAGE sql IMMUTABLE
+                     AS 'SELECT ($1).width * ($1).height';",
+        manual: false,
+    },
+    Case {
+        name: "change a composite type's attributes and those of one built on it",
+        setup: "CREATE TYPE shop.dims AS (width int, height int, unit varchar(10), note text);
+                CREATE TYPE shop.parcel AS (size shop.dims, weight int);
+                CREATE DOMAIN shop.sized AS shop.dims CHECK ((VALUE).width > 0);
+                CREATE TABLE shop.shipment (id int PRIMARY KEY, size shop.dims, sizes shop.dims[],
+                    parcel shop.parcel, boxed shop.sized, boxes shop.sized[]);
+                INSERT INTO shop.shipment VALUES (1, ROW(1, 2, 'cm', 'a'), ARRAY[ROW(3, 4, 'mm', NULL)::shop.dims, NULL],
+                    ROW(ROW(5, 6, 'm', 'b'), 7), ROW(8, 9, 'cm', NULL), ARRAY[ROW(10, 11, NULL, NULL)]::shop.sized[]),
+                    (2, NULL, NULL, NULL, NULL, NULL);
+                CREATE VIEW shop.shipment_widths AS SELECT id, (size).width, (parcel).size FROM shop.shipment;
+                CREATE FUNCTION shop.area(value shop.dims) RETURNS bigint LANGUAGE sql IMMUTABLE
+                    AS 'SELECT ($1).width * ($1).height';",
+        renames: &[],
+        change: "DROP VIEW shop.shipment_widths;
+                 DROP FUNCTION shop.area(shop.dims);
+                 DROP TABLE shop.shipment;
+                 DROP DOMAIN shop.sized;
+                 DROP TYPE shop.parcel;
+                 DROP TYPE shop.dims;
+                 CREATE TYPE shop.dims AS (unit text, height bigint, width int, depth int);
+                 CREATE TYPE shop.parcel AS (pieces int, size shop.dims);
+                 CREATE DOMAIN shop.sized AS shop.dims CHECK ((VALUE).width > 0);
+                 CREATE TABLE shop.shipment (id int PRIMARY KEY, size shop.dims, sizes shop.dims[],
+                     parcel shop.parcel, boxed shop.sized, boxes shop.sized[]);
+                 CREATE VIEW shop.shipment_widths AS SELECT id, (size).width, (parcel).size FROM shop.shipment;
+                 CREATE FUNCTION shop.area(value shop.dims) RETURNS bigint LANGUAGE sql IMMUTABLE
+                     AS 'SELECT ($1).width * ($1).height';",
+        manual: false,
+    },
+    Case {
+        name: "reorder a composite type's attributes and change a view and a BEGIN ATOMIC function to read a new one",
+        setup: "CREATE TYPE shop.span AS (low int, high int);
+                CREATE TABLE shop.booking (id int, during shop.span);
+                INSERT INTO shop.booking VALUES (1, ROW(1, 2));
+                CREATE VIEW shop.booking_low AS SELECT id, (during).low FROM shop.booking;
+                CREATE FUNCTION shop.width(value shop.span) RETURNS int LANGUAGE sql
+                    BEGIN ATOMIC SELECT (value).high - (value).low; END;",
+        renames: &[],
+        change: "DROP VIEW shop.booking_low;
+                 DROP FUNCTION shop.width(shop.span);
+                 ALTER TABLE shop.booking ALTER COLUMN during TYPE text USING during::text;
+                 DROP TYPE shop.span;
+                 CREATE TYPE shop.span AS (high int, low int, step int);
+                 ALTER TABLE shop.booking ALTER COLUMN during TYPE shop.span USING NULL;
+                 CREATE VIEW shop.booking_low AS SELECT id, (during).low, (during).step FROM shop.booking;
+                 CREATE FUNCTION shop.width(value shop.span) RETURNS int LANGUAGE sql
+                     BEGIN ATOMIC SELECT ((value).high - (value).low) / (value).step; END;",
+        manual: false,
+    },
+    Case {
+        name: "drop a composite type's attribute a view and a function read, changing them not to",
+        setup: "CREATE TYPE shop.span AS (low int, note text, high int);
+                CREATE TABLE shop.booking (id int, during shop.span);
+                INSERT INTO shop.booking VALUES (1, ROW(1, 'n', 2));
+                CREATE VIEW shop.booking_note AS SELECT id, (during).note FROM shop.booking;
+                CREATE MATERIALIZED VIEW shop.booking_notes AS SELECT (during).note FROM shop.booking;
+                CREATE FUNCTION shop.describe(value shop.span) RETURNS text LANGUAGE plpgsql
+                    AS $$BEGIN RETURN value.note; END$$;
+                GRANT EXECUTE ON FUNCTION shop.describe(shop.span) TO pg_monitor;
+                COMMENT ON VIEW shop.booking_note IS 'notes';",
+        renames: &[],
+        change: "DROP VIEW shop.booking_note;
+                 DROP MATERIALIZED VIEW shop.booking_notes;
+                 ALTER TYPE shop.span DROP ATTRIBUTE note;
+                 CREATE VIEW shop.booking_note AS SELECT id, (during).high FROM shop.booking;
+                 CREATE MATERIALIZED VIEW shop.booking_notes AS SELECT (during).high FROM shop.booking;
+                 COMMENT ON VIEW shop.booking_note IS 'notes';
+                 CREATE OR REPLACE FUNCTION shop.describe(value shop.span) RETURNS text LANGUAGE plpgsql
+                     AS $$BEGIN RETURN value.high::text; END$$;",
+        manual: false,
+    },
+    Case {
+        name: "reorder a composite type's attributes and add tables, a domain and a materialized view using it",
+        setup: "CREATE TYPE shop.span AS (low int, high int);
+                CREATE TABLE shop.booking (id int, during shop.span);
+                INSERT INTO shop.booking VALUES (1, ROW(1, 2));",
+        renames: &[],
+        change: "ALTER TABLE shop.booking ALTER COLUMN during TYPE text USING during::text;
+                 DROP TYPE shop.span;
+                 CREATE TYPE shop.span AS (high int, low int, step int);
+                 ALTER TABLE shop.booking ALTER COLUMN during TYPE shop.span USING NULL,
+                     ADD COLUMN spans shop.span[];
+                 CREATE DOMAIN shop.forward_span AS shop.span CHECK ((VALUE).low <= (VALUE).high);
+                 CREATE TABLE shop.plan (id int, during shop.forward_span, steps int DEFAULT 1);
+                 CREATE MATERIALIZED VIEW shop.booking_steps AS SELECT id, (during).step FROM shop.booking;
+                 CREATE FUNCTION shop.steps(value shop.span) RETURNS int LANGUAGE sql
+                     BEGIN ATOMIC SELECT (value).step; END;
+                 CREATE VIEW shop.plan_steps AS SELECT id, shop.steps(during) FROM shop.plan;",
+        manual: false,
+    },
+    Case {
+        name: "reorder a composite type's attributes and add a view reading a new one through a function returning it",
+        setup: "CREATE TYPE shop.span AS (low int, high int);
+                CREATE FUNCTION shop.spans() RETURNS SETOF shop.span LANGUAGE sql AS 'SELECT 1, 2 WHERE false';",
+        renames: &[],
+        change: "DROP FUNCTION shop.spans();
+                 DROP TYPE shop.span;
+                 CREATE TYPE shop.span AS (high int, low int, step int);
+                 CREATE FUNCTION shop.spans() RETURNS SETOF shop.span LANGUAGE sql AS 'SELECT 2, 1, 1 WHERE false';
+                 CREATE VIEW shop.span_steps AS SELECT x.step FROM shop.spans() x;",
+        manual: false,
+    },
+    Case {
+        name: "reorder a composite type with an attribute named as a PL/pgSQL keyword and add one of a NOT NULL domain",
+        setup: "CREATE DOMAIN shop.required_text AS text NOT NULL;
+                CREATE TYPE shop.measure AS (amount int, by text);
+                CREATE TABLE shop.reading (id int, value shop.measure);
+                INSERT INTO shop.reading VALUES (1, ROW(5, 'scale'));",
+        renames: &[],
+        change: "ALTER TABLE shop.reading ALTER COLUMN value TYPE text USING value::text;
+                 DROP TYPE shop.measure;
+                 CREATE TYPE shop.measure AS (by text, label shop.required_text, amount int);
+                 ALTER TABLE shop.reading ALTER COLUMN value TYPE shop.measure USING NULL;",
+        manual: false,
+    },
+    Case {
+        name: "retype a composite type's attribute an unchanged view reads and add a view on that view using the new type",
+        setup: "CREATE TYPE shop.span AS (low text, high int);
+                CREATE TABLE shop.booking (id int, during shop.span);
+                INSERT INTO shop.booking VALUES (1, ROW('7', 2));
+                CREATE VIEW shop.booking_low AS SELECT id, (during).low FROM shop.booking;",
+        renames: &[],
+        change: "DROP VIEW shop.booking_low;
+                 ALTER TABLE shop.booking ALTER COLUMN during TYPE text USING during::text;
+                 DROP TYPE shop.span;
+                 CREATE TYPE shop.span AS (low int, high int);
+                 ALTER TABLE shop.booking ALTER COLUMN during TYPE shop.span USING NULL;
+                 CREATE VIEW shop.booking_low AS SELECT id, (during).low FROM shop.booking;
+                 CREATE VIEW shop.booking_next AS SELECT id, low + 1 AS next FROM shop.booking_low;",
+        manual: false,
+    },
+    Case {
+        name: "reorder a composite type's attributes and change a BEGIN ATOMIC function reading it through an \
+               unchanged view",
+        setup: "CREATE TYPE shop.span AS (low int, high int);
+                CREATE TABLE shop.booking (id int, during shop.span);
+                CREATE VIEW shop.booking_spans AS SELECT id, during FROM shop.booking;
+                CREATE FUNCTION shop.booked() RETURNS bigint LANGUAGE sql
+                    BEGIN ATOMIC SELECT count(*) FROM shop.booking_spans; END;",
+        renames: &[],
+        change: "DROP FUNCTION shop.booked();
+                 DROP VIEW shop.booking_spans;
+                 ALTER TABLE shop.booking ALTER COLUMN during TYPE text USING during::text;
+                 DROP TYPE shop.span;
+                 CREATE TYPE shop.span AS (high int, low int);
+                 ALTER TABLE shop.booking ALTER COLUMN during TYPE shop.span USING NULL;
+                 CREATE VIEW shop.booking_spans AS SELECT id, during FROM shop.booking;
+                 CREATE FUNCTION shop.booked() RETURNS bigint LANGUAGE sql
+                     BEGIN ATOMIC SELECT count(*) FROM shop.booking_spans WHERE id > 0; END;",
+        manual: false,
+    },
+    Case {
+        name: "drop the last attribute of a composite type a column uses",
+        setup: "CREATE TYPE shop.span AS (low int, high int);
+                CREATE TABLE shop.booking (id int, during shop.span);
+                INSERT INTO shop.booking VALUES (1, ROW(1, 2));",
+        renames: &[],
+        change: "ALTER TYPE shop.span DROP ATTRIBUTE high;",
+        manual: false,
+    },
+    Case {
+        name: "reorder the attributes of a composite type nothing uses",
+        setup: "CREATE TYPE shop.span AS (low int, high int);",
+        renames: &[],
+        change: "DROP TYPE shop.span; CREATE TYPE shop.span AS (high int, low int);",
+        manual: false,
+    },
+    Case {
+        name: "retype an attribute of a composite type generated columns read and hold \
+               (left to a person before PostgreSQL 17)",
+        setup: "CREATE TYPE shop.span AS (low int, high int);
+                CREATE TABLE shop.booking (id int, during shop.span,
+                    low int GENERATED ALWAYS AS ((during).low) STORED,
+                    fixed shop.span GENERATED ALWAYS AS (CASE WHEN id > 0 THEN during END) STORED);
+                INSERT INTO shop.booking (id, during) VALUES (1, ROW(1, 2));",
+        renames: &[],
+        change: "ALTER TABLE shop.booking DROP COLUMN low, DROP COLUMN fixed;
+                 ALTER TABLE shop.booking ALTER COLUMN during TYPE text USING during::text;
+                 DROP TYPE shop.span;
+                 CREATE TYPE shop.span AS (low bigint, high int);
+                 ALTER TABLE shop.booking ALTER COLUMN during TYPE shop.span USING during::shop.span,
+                     ADD COLUMN low int GENERATED ALWAYS AS ((during).low) STORED,
+                     ADD COLUMN fixed shop.span GENERATED ALWAYS AS (CASE WHEN id > 0 THEN during END) STORED;",
+        manual: true,
     },
     Case {
         name: "drop a table others reference",
@@ -1050,7 +1725,7 @@ const CASES: &[Case] = &[
         manual: false,
     },
     Case {
-        name: "drop a composite type's attribute of an enum by hand and remove a label of the enum",
+        name: "drop a composite type's attribute of an enum and remove a label of the enum",
         setup: "CREATE TYPE shop.mood AS ENUM ('happy', 'sad', 'meh');
                 CREATE TYPE shop.feeling AS (label text, mood shop.mood);",
         renames: &[],
@@ -1058,10 +1733,10 @@ const CASES: &[Case] = &[
                  ALTER TYPE shop.mood RENAME TO mood_before;
                  CREATE TYPE shop.mood AS ENUM ('happy', 'sad');
                  DROP TYPE shop.mood_before;",
-        manual: true,
+        manual: false,
     },
     Case {
-        name: "change a domain's base type from an enum by hand and remove a label of the enum",
+        name: "change a domain's base type from an enum and remove a label of the enum",
         setup: "CREATE TYPE shop.mood AS ENUM ('happy', 'sad', 'meh');
                 CREATE DOMAIN shop.feeling AS shop.mood;",
         renames: &[],
@@ -1070,7 +1745,7 @@ const CASES: &[Case] = &[
                  ALTER TYPE shop.mood RENAME TO mood_before;
                  CREATE TYPE shop.mood AS ENUM ('happy', 'sad');
                  DROP TYPE shop.mood_before;",
-        manual: true,
+        manual: false,
     },
     Case {
         name: "rename a primary key a view groups by that a policy reads",
@@ -1139,7 +1814,7 @@ async fn capture(database: &TestDatabase) -> DatabaseSchema {
 }
 
 /// What went wrong with one case, if anything.
-async fn run_case(server: &Arc<TestServer>, index: usize, case: &Case) -> Option<String> {
+async fn run_case(server: &Arc<TestServer>, index: usize, case: &Case, major_version: i32) -> Option<String> {
     let before = server.create_database(&format!("real_world_{index}_before")).await;
     let after = server.create_database(&format!("real_world_{index}_after")).await;
     for database in [&before, &after] {
@@ -1166,8 +1841,9 @@ async fn run_case(server: &Arc<TestServer>, index: usize, case: &Case) -> Option
         Err(error) => return Some(format!("generate failed: {error}")),
     };
     let mut problems = Vec::new();
-    if case.manual != !diff.manual.is_empty() {
-        problems.push(format!("expected manual = {}, got {:?}", case.manual, diff.manual));
+    let manual = case.manual && !(major_version >= 17 && case.name.ends_with(MANUAL_BEFORE_17));
+    if manual != !diff.manual.is_empty() {
+        problems.push(format!("expected manual = {manual}, got {:?}", diff.manual));
     }
     // As a generated migration runs: each file commits on its own.
     let (up, down) = (diff.up.join("-- next file\n"), diff.down.join("-- next file\n"));
@@ -1206,7 +1882,7 @@ async fn generated_migrations_for_everyday_changes_run_up_and_down() {
         if atomic && major_version < 14 {
             continue;
         }
-        if let Some(problem) = run_case(&server, index, case).await {
+        if let Some(problem) = run_case(&server, index, case, major_version).await {
             failures.push(format!("== {}\n{problem}", case.name));
         }
     }
@@ -1374,4 +2050,608 @@ async fn awkward_schemas_render_and_rebuild_or_are_listed() {
         }
     }
     assert!(failures.is_empty(), "{} failed:\n\n{}", failures.len(), failures.join("\n\n"));
+}
+
+/// Owners, privileges and comments of the objects in schema `shop`, as text
+/// (not part of the schema model, so not compared there).
+async fn kept_state(database: &TestDatabase) -> Vec<String> {
+    let mut connection = database.connect().await;
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT format('%s %s owner=%s acl=%s comment=%s', kind, name, owner, acl, comment) FROM (
+             SELECT 'relation' AS kind, c.relname::text AS name, c.relowner::regrole::text AS owner,
+                    c.relacl::text AS acl, obj_description(c.oid, 'pg_class') AS comment
+             FROM pg_class c WHERE c.relnamespace = 'shop'::regnamespace AND c.relkind IN ('r', 'v', 'm')
+             UNION ALL
+             SELECT 'column', c.relname || '.' || a.attname, '', a.attacl::text, col_description(c.oid, a.attnum)
+             FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+             WHERE c.relnamespace = 'shop'::regnamespace AND c.relkind IN ('r', 'v', 'm')
+             UNION ALL
+             SELECT 'routine', p.oid::regprocedure::text, p.proowner::regrole::text, p.proacl::text,
+                    obj_description(p.oid, 'pg_proc')
+             FROM pg_proc p WHERE p.pronamespace = 'shop'::regnamespace
+             UNION ALL
+             SELECT 'type', t.typname::text, t.typowner::regrole::text, t.typacl::text, obj_description(t.oid, 'pg_type')
+             FROM pg_type t WHERE t.typnamespace = 'shop'::regnamespace AND t.typtype IN ('e', 'd')
+         ) objects ORDER BY 1",
+    )
+    .fetch_all(&mut connection)
+    .await
+    .unwrap();
+    database.close(connection).await;
+    rows
+}
+
+/// Objects a generated migration drops and creates again (the enum, a
+/// domain on it, a function taking it, a view using that function, rebuilt
+/// for a removed label; a function whose result type changes) keep their
+/// owners, privileges (also revoked defaults, column privileges and grant
+/// options) and comments, up and down.
+#[tokio::test]
+async fn objects_created_again_keep_their_owners_privileges_and_comments() {
+    let server = TestServer::start().await;
+    let before = server.create_database("real_world_kept_before").await;
+    let after = server.create_database("real_world_kept_after").await;
+    let superuser = {
+        let mut connection = before.connect().await;
+        let superuser: bool = sqlx::query_scalar("SELECT rolsuper FROM pg_roles WHERE rolname = current_user")
+            .fetch_one(&mut connection)
+            .await
+            .unwrap();
+        before.close(connection).await;
+        superuser
+    };
+    let setup = "CREATE SCHEMA shop;
+        CREATE TYPE shop.level AS ENUM ('a', 'b', 'c');
+        CREATE DOMAIN shop.known_level AS shop.level NOT NULL;
+        CREATE TABLE shop.item (id int PRIMARY KEY, lv shop.known_level, note text);
+        CREATE FUNCTION shop.rank_of(l shop.level) RETURNS int LANGUAGE sql IMMUTABLE
+            AS $$SELECT CASE WHEN l = 'a' THEN 1 ELSE 2 END$$;
+        CREATE FUNCTION shop.label() RETURNS text LANGUAGE sql AS $$SELECT 'x'$$;
+        CREATE VIEW shop.ranked AS SELECT id, shop.rank_of(lv) AS rank, note FROM shop.item;
+        REVOKE USAGE ON TYPE shop.level FROM PUBLIC;
+        GRANT USAGE ON TYPE shop.level TO pg_monitor;
+        COMMENT ON TYPE shop.level IS 'levels';
+        COMMENT ON DOMAIN shop.known_level IS 'known levels';
+        REVOKE EXECUTE ON FUNCTION shop.rank_of(shop.level) FROM PUBLIC;
+        GRANT EXECUTE ON FUNCTION shop.rank_of(shop.level) TO pg_monitor WITH GRANT OPTION;
+        COMMENT ON FUNCTION shop.rank_of(shop.level) IS 'rank';
+        REVOKE EXECUTE ON FUNCTION shop.label() FROM PUBLIC;
+        COMMENT ON FUNCTION shop.label() IS 'label';
+        GRANT SELECT ON shop.ranked TO pg_monitor WITH GRANT OPTION;
+        GRANT SELECT (note) ON shop.ranked TO PUBLIC;
+        COMMENT ON VIEW shop.ranked IS 'ranked items';
+        COMMENT ON COLUMN shop.ranked.rank IS 'the rank';";
+    for database in [&before, &after] {
+        execute(database, setup).await.unwrap();
+        if superuser {
+            execute(
+                database,
+                "DO $$BEGIN
+                     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'sqlx_schema_kept_owner') THEN
+                         CREATE ROLE sqlx_schema_kept_owner;
+                     END IF;
+                 END$$;
+                 ALTER VIEW shop.ranked OWNER TO sqlx_schema_kept_owner;
+                 ALTER FUNCTION shop.label() OWNER TO sqlx_schema_kept_owner;",
+            )
+            .await
+            .unwrap();
+        }
+    }
+    execute(
+        &after,
+        "DROP VIEW shop.ranked;
+         DROP FUNCTION shop.rank_of(shop.level);
+         DROP FUNCTION shop.label();
+         ALTER TYPE shop.level RENAME TO level_before;
+         ALTER DOMAIN shop.known_level RENAME TO known_level_before;
+         CREATE TYPE shop.level AS ENUM ('a', 'c');
+         CREATE DOMAIN shop.known_level AS shop.level NOT NULL;
+         ALTER TABLE shop.item ALTER COLUMN lv TYPE shop.known_level USING lv::text::shop.known_level;
+         DROP DOMAIN shop.known_level_before;
+         DROP TYPE shop.level_before;
+         CREATE FUNCTION shop.rank_of(l shop.level) RETURNS int LANGUAGE sql IMMUTABLE
+             AS $$SELECT CASE WHEN l = 'a' THEN 1 ELSE 2 END$$;
+         CREATE FUNCTION shop.label() RETURNS varchar LANGUAGE sql AS $$SELECT 'x'::varchar$$;
+         CREATE VIEW shop.ranked AS SELECT id, shop.rank_of(lv) AS rank, note FROM shop.item;",
+    )
+    .await
+    .unwrap();
+    let kept = kept_state(&before).await;
+    let (original, desired) = (capture(&before).await, capture(&after).await);
+    let diff = SchemaDiff::new(original.clone(), desired.clone()).generate(&SchemaDiffOptions::default()).unwrap();
+    assert!(diff.manual.is_empty(), "{:?}", diff.manual);
+    for sql in &diff.up {
+        execute(&before, sql).await.unwrap();
+    }
+    let comparison = desired.compare(&capture(&before).await);
+    assert!(comparison.is_identical(), "{}\n{}", comparison.summary(10), diff.up.join("\n"));
+    // The function whose result type changed is the only difference.
+    let changed = |state: Vec<String>| -> Vec<String> {
+        state.into_iter().map(|row| row.replace("shop.label()", "label")).collect()
+    };
+    assert_eq!(changed(kept_state(&before).await), changed(kept.clone()), "up:\n{}", diff.up.join("\n"));
+    for sql in &diff.down {
+        execute(&before, sql).await.unwrap();
+    }
+    assert_eq!(kept_state(&before).await, kept, "down:\n{}", diff.down.join("\n"));
+}
+
+/// A table PostgreSQL cannot change in place for an enum rebuild (a
+/// partition key on the enum, a generated column of a domain on it) is
+/// left to a person, or with `allow_table_rewrite` created again with its
+/// rows: identity and owned sequences go on, partitions, indexes, foreign
+/// keys both ways, a view reading it, its privileges and comments come
+/// back; the down SQL rewrites it back the same way.
+#[tokio::test]
+async fn tables_rewritten_for_an_enum_rebuild_keep_their_rows() {
+    let server = TestServer::start().await;
+    let before = server.create_database("real_world_rewrite_before").await;
+    let after = server.create_database("real_world_rewrite_after").await;
+    // As the tables' owner, not a superuser (who passes row security even
+    // when forced).
+    let as_owner = as_owner_role(&before).await;
+    let _ = as_owner_role(&after).await;
+    let setup = |labels: &str| {
+        format!(
+            "CREATE SCHEMA shop;
+             CREATE TYPE shop.level AS ENUM ({labels});
+             CREATE DOMAIN shop.known_level AS shop.level;
+             CREATE SEQUENCE shop.ticket_number;
+             CREATE TABLE shop.ticket (id bigint GENERATED ALWAYS AS IDENTITY, lv shop.level NOT NULL,
+                 number int DEFAULT nextval('shop.ticket_number'), note text, PRIMARY KEY (id, lv))
+                 PARTITION BY LIST (lv);
+             ALTER SEQUENCE shop.ticket_number OWNED BY shop.ticket.number;
+             CREATE TABLE shop.ticket_a PARTITION OF shop.ticket FOR VALUES IN ('a');
+             CREATE TABLE shop.ticket_c PARTITION OF shop.ticket FOR VALUES IN ('c');
+             CREATE INDEX ticket_note ON shop.ticket (note);
+             CREATE INDEX ticket_a_number ON shop.ticket_a (number);
+             CREATE TABLE shop.ticket_ref (id bigint, lv shop.level, FOREIGN KEY (id, lv) REFERENCES shop.ticket (id, lv));
+             CREATE VIEW shop.ticket_notes AS SELECT id, note FROM shop.ticket;
+             GRANT SELECT ON shop.ticket TO pg_monitor;
+             COMMENT ON TABLE shop.ticket IS 'tickets';
+             CREATE TABLE shop.flag (id int PRIMARY KEY,
+                 kind shop.known_level GENERATED ALWAYS AS ('a'::shop.known_level) STORED);"
+        )
+    };
+    execute(&before, &as_owner(&setup("'a', 'b', 'c'"))).await.unwrap();
+    execute(&after, &as_owner(&setup("'a', 'c'"))).await.unwrap();
+    execute(
+        &before,
+        &as_owner(
+            "INSERT INTO shop.ticket (lv, note) VALUES ('a', 'one'), ('c', 'two'), ('a', 'three');
+         INSERT INTO shop.ticket_ref VALUES (1, 'a'), (2, 'c');
+         INSERT INTO shop.flag (id) VALUES (1), (2);",
+        ),
+    )
+    .await
+    .unwrap();
+    // Forced row security that hides every row unless the reader asks: a
+    // copy under it would lose them. Comments on parts and on the identity
+    // sequence, which has a grant too.
+    for database in [&before, &after] {
+        execute(
+            database,
+            &as_owner("ALTER TABLE shop.ticket ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;
+             CREATE POLICY ticket_reader ON shop.ticket
+                 USING (coalesce(current_setting('sqlx_schema.test_reader', true), '') = 'all');
+             CREATE FUNCTION shop.ticket_touched() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NEW; END$$;
+             CREATE TRIGGER ticket_touch BEFORE UPDATE ON shop.ticket FOR EACH ROW EXECUTE FUNCTION shop.ticket_touched();
+             COMMENT ON INDEX shop.ticket_note IS 'notes';
+             COMMENT ON CONSTRAINT ticket_pkey ON shop.ticket IS 'the key';
+             COMMENT ON TRIGGER ticket_touch ON shop.ticket IS 'touch';
+             COMMENT ON POLICY ticket_reader ON shop.ticket IS 'readers';
+             GRANT USAGE ON SEQUENCE shop.ticket_id_seq TO pg_monitor;
+             COMMENT ON SEQUENCE shop.ticket_id_seq IS 'ids';"),
+        )
+        .await
+        .unwrap();
+    }
+    let kept = rewritten_rows(&before).await;
+    let (original, desired) = (capture(&before).await, capture(&after).await);
+    let left = SchemaDiff::new(original.clone(), desired.clone()).generate(&SchemaDiffOptions::default()).unwrap();
+    assert!(left.manual.iter().any(|change| change.reason.contains("partition key")), "{:?}", left.manual);
+    let diff = SchemaDiff::new(original.clone(), desired.clone())
+        .allow_table_rewrite()
+        .generate(&SchemaDiffOptions::default())
+        .unwrap();
+    assert!(diff.manual.is_empty() && diff.down_manual.is_empty(), "{:?} {:?}", diff.manual, diff.down_manual);
+    for sql in &diff.up {
+        execute(&before, &as_owner(sql)).await.unwrap_or_else(|error| panic!("{error}\n{}", diff.up.join("\n")));
+    }
+    let comparison = desired.compare(&capture(&before).await);
+    assert!(comparison.is_identical(), "{}\n{}", comparison.summary(10), diff.up.join("\n"));
+    assert_eq!(rewritten_rows(&before).await, kept, "up:\n{}", diff.up.join("\n"));
+    // The identity and the owned sequence go on where they were.
+    let mut connection = before.connect().await;
+    sqlx::raw_sql("SET sqlx_schema.test_reader = 'all'; INSERT INTO shop.ticket (lv, note) VALUES ('c', 'four');")
+        .execute(&mut connection)
+        .await
+        .unwrap();
+    let next: (i64, i32) = sqlx::query_as("SELECT id, number FROM shop.ticket WHERE note = 'four'")
+        .fetch_one(&mut connection)
+        .await
+        .unwrap();
+    sqlx::raw_sql("DELETE FROM shop.ticket WHERE note = 'four';").execute(&mut connection).await.unwrap();
+    before.close(connection).await;
+    assert_eq!(next, (4, 4));
+    for sql in &diff.down {
+        execute(&before, &as_owner(sql)).await.unwrap_or_else(|error| panic!("{error}\n{}", diff.down.join("\n")));
+    }
+    let comparison = original.compare(&capture(&before).await);
+    assert!(comparison.is_identical(), "{}\n{}", comparison.summary(10), diff.down.join("\n"));
+    assert_eq!(rewritten_rows(&before).await, kept, "down:\n{}", diff.down.join("\n"));
+}
+
+/// A composite type whose attributes are reordered, dropped, retyped and
+/// added is rebuilt: values move attribute by attribute, by name, in
+/// columns, arrays, a domain over it and a composite type holding it (whose
+/// attributes change too), as the tables' owner, and the types keep their
+/// privileges and comments; the down SQL converts them back (the values of
+/// attributes the up SQL dropped are gone).
+#[tokio::test]
+async fn composite_types_rebuilt_convert_values_by_attribute_name() {
+    let server = TestServer::start().await;
+    let before = server.create_database("real_world_composite_before").await;
+    let after = server.create_database("real_world_composite_after").await;
+    let as_owner = as_owner_role(&before).await;
+    let _ = as_owner_role(&after).await;
+    let setup = |dims: &str, parcel: &str| {
+        format!(
+            "CREATE SCHEMA shop;
+             CREATE TYPE shop.dims AS ({dims});
+             CREATE TYPE shop.parcel AS ({parcel});
+             CREATE DOMAIN shop.sized AS shop.dims CHECK ((VALUE).width > 0);
+             CREATE TABLE shop.shipment (id int PRIMARY KEY, size shop.dims, sizes shop.dims[],
+                 parcel shop.parcel, boxed shop.sized, boxes shop.sized[]);
+             GRANT USAGE ON TYPE shop.dims TO pg_monitor;
+             COMMENT ON TYPE shop.dims IS 'dimensions';"
+        )
+    };
+    let old = ("width int, height int, unit varchar(10), note text", "size shop.dims, weight int");
+    execute(&before, &as_owner(&setup(old.0, old.1))).await.unwrap();
+    execute(&after, &as_owner(&setup("unit text, height bigint, width int, depth int", "pieces int, size shop.dims")))
+        .await
+        .unwrap();
+    execute(
+        &before,
+        &as_owner(
+            "INSERT INTO shop.shipment VALUES
+                 (1, ROW(1, 2, 'cm', 'a'), ARRAY[ROW(3, 4, 'mm', NULL)::shop.dims, NULL],
+                  ROW(ROW(5, 6, 'm', 'b'), 7), ROW(8, 9, 'cm', 'c'), ARRAY[ROW(10, 11, NULL, 'd')]::shop.sized[]),
+                 (2, ROW(NULL, NULL, NULL, NULL), '{}', ROW(NULL, NULL), NULL, NULL),
+                 (3, NULL, NULL, NULL, NULL, NULL);",
+        ),
+    )
+    .await
+    .unwrap();
+    let (original, desired) = (capture(&before).await, capture(&after).await);
+    let diff = SchemaDiff::new(original.clone(), desired.clone()).generate(&SchemaDiffOptions::default()).unwrap();
+    assert!(diff.manual.is_empty() && diff.down_manual.is_empty(), "{:?} {:?}", diff.manual, diff.down_manual);
+    let notes = diff.notes.join("\n");
+    assert!(notes.contains("attribute(s) note are dropped"), "{notes}");
+    assert!(notes.contains("height (integer to bigint)"), "{notes}");
+    assert!(notes.contains("attribute(s) weight are dropped"), "{notes}");
+    for sql in &diff.up {
+        execute(&before, &as_owner(sql)).await.unwrap_or_else(|error| panic!("{error}\n{}", diff.up.join("\n")));
+    }
+    let comparison = desired.compare(&capture(&before).await);
+    assert!(comparison.is_identical(), "{}\n{}", comparison.summary(10), diff.up.join("\n"));
+    assert_eq!(
+        shipment_values(&before).await,
+        [
+            r#"1 (cm,2,1,) {"(mm,4,3,)",NULL} (,"(m,6,5,)") (cm,9,8,) {"(,11,10,)"}"#,
+            "2 (,,,) {} (,) - -",
+            "3 - - - - -",
+            "{=U/owner,owner=U/owner,pg_monitor=U/owner} dimensions",
+        ],
+        "up:\n{}",
+        diff.up.join("\n")
+    );
+    for sql in &diff.down {
+        execute(&before, &as_owner(sql)).await.unwrap_or_else(|error| panic!("{error}\n{}", diff.down.join("\n")));
+    }
+    let comparison = original.compare(&capture(&before).await);
+    assert!(comparison.is_identical(), "{}\n{}", comparison.summary(10), diff.down.join("\n"));
+    assert_eq!(
+        shipment_values(&before).await,
+        [
+            r#"1 (1,2,cm,) {"(3,4,mm,)",NULL} ("(5,6,m,)",) (8,9,cm,) {"(10,11,,)"}"#,
+            "2 (,,,) {} (,) - -",
+            "3 - - - - -",
+            "{=U/owner,owner=U/owner,pg_monitor=U/owner} dimensions",
+        ],
+        "down:\n{}",
+        diff.down.join("\n")
+    );
+}
+
+/// [`composite_types_rebuilt_convert_values_by_attribute_name`]'s rows, and
+/// the type's privileges (its owner named `owner`) and comment.
+async fn shipment_values(database: &TestDatabase) -> Vec<String> {
+    let mut connection = database.connect().await;
+    let mut lines: Vec<String> = sqlx::query_scalar(
+        "SELECT concat_ws(' ', id, coalesce(size::text, '-'), coalesce(sizes::text, '-'), coalesce(parcel::text, '-'),
+                coalesce(boxed::text, '-'), coalesce(boxes::text, '-'))
+         FROM shop.shipment ORDER BY id",
+    )
+    .fetch_all(&mut connection)
+    .await
+    .unwrap();
+    let kept: String = sqlx::query_scalar(
+        "SELECT concat_ws(' ', replace(typacl::text, typowner::regrole::text, 'owner'), obj_description(oid, 'pg_type'))
+         FROM pg_type WHERE oid = 'shop.dims'::regtype",
+    )
+    .fetch_one(&mut connection)
+    .await
+    .unwrap();
+    database.close(connection).await;
+    lines.push(kept);
+    lines
+}
+
+/// Values converted to a composite type's attribute of a shorter length
+/// fail instead of being cut: the down SQL of a widened attribute refuses a
+/// value written since that no longer fits.
+#[tokio::test]
+async fn composite_conversions_refuse_values_too_long_instead_of_cutting_them() {
+    let server = TestServer::start().await;
+    let before = server.create_database("real_world_composite_long_before").await;
+    let after = server.create_database("real_world_composite_long_after").await;
+    let setup = |dims: &str| {
+        format!("CREATE SCHEMA shop; CREATE TYPE shop.dims AS ({dims}); CREATE TABLE shop.item (d shop.dims);")
+    };
+    execute(&before, &setup("width int, unit varchar(3)")).await.unwrap();
+    execute(&after, &setup("unit text, width int")).await.unwrap();
+    execute(&before, "INSERT INTO shop.item VALUES (ROW(1, 'cm'));").await.unwrap();
+    let diff =
+        SchemaDiff::new(capture(&before).await, capture(&after).await).generate(&SchemaDiffOptions::default()).unwrap();
+    assert!(diff.manual.is_empty() && diff.down_manual.is_empty(), "{:?} {:?}", diff.manual, diff.down_manual);
+    for sql in &diff.up {
+        execute(&before, sql).await.unwrap_or_else(|error| panic!("{error}\n{}", diff.up.join("\n")));
+    }
+    execute(&before, "INSERT INTO shop.item VALUES (ROW('metres', 2));").await.unwrap();
+    let mut failure = None;
+    for sql in &diff.down {
+        if let Err(error) = execute(&before, sql).await {
+            failure = Some(error);
+            break;
+        }
+    }
+    let failure = failure.unwrap_or_else(|| panic!("the down SQL cut the value:\n{}", diff.down.join("\n")));
+    assert!(failure.contains("too long"), "{failure}");
+}
+
+/// The down SQL's rebuild back of a composite type that keeps no attribute,
+/// into one with an attribute of a `NOT NULL` domain, is left to a person:
+/// every value would become a row of `NULL`s the domain refuses.
+#[tokio::test]
+async fn composite_rebuilds_back_into_nulls_a_domain_refuses_are_left_to_a_person() {
+    let server = TestServer::start().await;
+    let before = server.create_database("real_world_composite_back_before").await;
+    let after = server.create_database("real_world_composite_back_after").await;
+    let setup = |tag: &str| {
+        format!(
+            "CREATE SCHEMA shop; CREATE DOMAIN shop.code AS text NOT NULL; CREATE TYPE shop.tag AS ({tag});
+             CREATE TABLE shop.item (id int, t shop.tag);"
+        )
+    };
+    execute(&before, &setup("c shop.code")).await.unwrap();
+    execute(&after, &setup("label text")).await.unwrap();
+    let diff =
+        SchemaDiff::new(capture(&before).await, capture(&after).await).generate(&SchemaDiffOptions::default()).unwrap();
+    assert!(diff.manual.is_empty(), "{:?}", diff.manual);
+    assert!(
+        diff.down_manual.iter().any(|change| change.object == "type shop.tag" && change.reason.contains("NOT NULL")),
+        "{:?}\n{}",
+        diff.down_manual,
+        diff.down.join("\n")
+    );
+}
+
+/// A composite type rebuild that other changes of the migration cannot be
+/// ordered around (they name the type or an attribute only one side has,
+/// or need a routine created after the rebuild) is left to a person.
+#[tokio::test]
+async fn composite_rebuilds_other_changes_cannot_be_ordered_around_are_left_to_a_person() {
+    let server = TestServer::start().await;
+    let setup = "CREATE SCHEMA shop;
+                 CREATE TYPE shop.span AS (low int, high int);
+                 CREATE DOMAIN shop.sized AS shop.span;
+                 CREATE TABLE shop.booking (id int, during shop.span DEFAULT ROW(1, 2)::shop.span);";
+    let reorder = "ALTER TABLE shop.booking ALTER COLUMN during DROP DEFAULT,
+                       ALTER COLUMN during TYPE text USING during::text;
+                   DROP DOMAIN shop.sized;
+                   DROP TYPE shop.span;
+                   CREATE TYPE shop.span AS (high int, low int, step int);
+                   CREATE DOMAIN shop.sized AS shop.span;
+                   ALTER TABLE shop.booking ALTER COLUMN during TYPE shop.span USING NULL;";
+    let cases = [
+        ("a domain check reading a new attribute", "ALTER DOMAIN shop.sized ADD CHECK ((VALUE).step > 0);"),
+        ("a new table's check reading a new attribute", "CREATE TABLE shop.plan (s shop.span CHECK ((s).step > 0));"),
+        (
+            "a new column's default building a value of the type",
+            "ALTER TABLE shop.booking ADD COLUMN next shop.span DEFAULT ROW(0, 0, 1)::shop.span;",
+        ),
+        (
+            "a default calling a new function that returns the type",
+            "CREATE FUNCTION shop.empty_span() RETURNS shop.span LANGUAGE sql AS 'SELECT ROW(1, 0, 1)::shop.span';
+             ALTER TABLE shop.booking ALTER COLUMN during SET DEFAULT shop.empty_span();",
+        ),
+        (
+            "an index calling a new function that reads a new attribute",
+            "CREATE FUNCTION shop.span_step(shop.span) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT ($1).step';
+             CREATE INDEX booking_step ON shop.booking (shop.span_step(during));",
+        ),
+        (
+            "a policy elsewhere reading a new attribute in a subquery",
+            "CREATE TABLE shop.account (id int);
+             ALTER TABLE shop.account ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY stepping ON shop.account USING (EXISTS (SELECT 1 FROM shop.booking b WHERE (b.during).step > 0));",
+        ),
+        (
+            "a new check reading an attribute whose type changes",
+            "ALTER TABLE shop.booking ALTER COLUMN during TYPE text USING during::text;
+             ALTER TYPE shop.span ALTER ATTRIBUTE high TYPE text;
+             ALTER TABLE shop.booking ALTER COLUMN during TYPE shop.span USING NULL;
+             ALTER TABLE shop.booking ADD CONSTRAINT high_set CHECK ((during).high <> '');",
+        ),
+        (
+            "no attribute kept and a new one of a NOT NULL domain",
+            "ALTER TABLE shop.booking ALTER COLUMN during TYPE text USING during::text;
+             DROP DOMAIN shop.sized;
+             DROP TYPE shop.span;
+             CREATE DOMAIN shop.required AS int NOT NULL;
+             CREATE TYPE shop.span AS (start shop.required);
+             CREATE DOMAIN shop.sized AS shop.span;
+             ALTER TABLE shop.booking ALTER COLUMN during TYPE shop.span USING NULL;",
+        ),
+        (
+            "a check elsewhere building a value of the type",
+            "CREATE TABLE shop.limits (n int CHECK ((ROW(n, n, n)::shop.span).step > 0));",
+        ),
+    ];
+    for (index, (name, change)) in cases.iter().enumerate() {
+        let before = server.create_database(&format!("real_world_composite_refused_{index}_before")).await;
+        let after = server.create_database(&format!("real_world_composite_refused_{index}_after")).await;
+        execute(&before, setup).await.unwrap();
+        execute(&after, setup).await.unwrap();
+        execute(&after, &format!("{reorder}\n{change}")).await.unwrap_or_else(|error| panic!("{name}: {error}"));
+        let diff = SchemaDiff::new(capture(&before).await, capture(&after).await)
+            .generate(&SchemaDiffOptions::default())
+            .unwrap();
+        assert!(
+            diff.manual.iter().any(|change| change.object == "type shop.span"),
+            "{name}: {:?}\n{}",
+            diff.manual,
+            diff.up.join("\n")
+        );
+    }
+}
+
+/// The rows, privileges and comment [`tables_rewritten_for_an_enum_rebuild_keep_their_rows`] keeps.
+async fn rewritten_rows(database: &TestDatabase) -> String {
+    let mut connection = database.connect().await;
+    sqlx::raw_sql("SET sqlx_schema.test_reader = 'all'").execute(&mut connection).await.unwrap();
+    let rows: String = sqlx::query_scalar(
+        "SELECT concat_ws(' | ',
+                     (SELECT string_agg(format('%s:%s:%s:%s', id, lv, number, note), ',' ORDER BY id) FROM shop.ticket),
+                     (SELECT string_agg(format('%s:%s', id, lv), ',' ORDER BY id) FROM shop.ticket_ref),
+                     (SELECT string_agg(format('%s:%s', id, kind), ',' ORDER BY id) FROM shop.flag),
+                     (SELECT relacl::text FROM pg_class WHERE oid = 'shop.ticket'::regclass),
+                     obj_description('shop.ticket'::regclass, 'pg_class'),
+                     pg_get_serial_sequence('shop.ticket', 'id'),
+                     (SELECT relacl::text FROM pg_class WHERE oid = pg_get_serial_sequence('shop.ticket', 'id')::regclass),
+                     obj_description(pg_get_serial_sequence('shop.ticket', 'id')::regclass, 'pg_class'),
+                     obj_description('shop.ticket_note'::regclass, 'pg_class'),
+                     (SELECT obj_description(oid, 'pg_constraint') FROM pg_constraint WHERE conname = 'ticket_pkey' AND conrelid = 'shop.ticket'::regclass),
+                     (SELECT obj_description(oid, 'pg_trigger') FROM pg_trigger WHERE tgname = 'ticket_touch' AND tgrelid = 'shop.ticket'::regclass),
+                     (SELECT obj_description(oid, 'pg_policy') FROM pg_policy WHERE polname = 'ticket_reader' AND polrelid = 'shop.ticket'::regclass))",
+    )
+    .fetch_one(&mut connection)
+    .await
+    .unwrap();
+    database.close(connection).await;
+    rows
+}
+
+/// Runs `sql` as a role that owns what it creates rather than a superuser
+/// (who passes row security even when it is forced): on a superuser's
+/// server as `sqlx_schema_test_owner`, made for it.
+async fn as_owner_role(database: &TestDatabase) -> impl Fn(&str) -> String + use<> {
+    let mut connection = database.connect().await;
+    let superuser: bool = sqlx::query_scalar("SELECT rolsuper FROM pg_roles WHERE rolname = current_user")
+        .fetch_one(&mut connection)
+        .await
+        .unwrap();
+    database.close(connection).await;
+    if superuser {
+        execute(
+            database,
+            "DO $$BEGIN
+                 IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'sqlx_schema_test_owner') THEN
+                     CREATE ROLE sqlx_schema_test_owner;
+                 END IF;
+                 EXECUTE format('GRANT CREATE ON DATABASE %I TO sqlx_schema_test_owner', current_database());
+             END$$;",
+        )
+        .await
+        .unwrap();
+    }
+    move |sql: &str| {
+        if superuser { format!("SET LOCAL ROLE sqlx_schema_test_owner;\n{sql}") } else { sql.to_owned() }
+    }
+}
+
+/// A generated foreign key to a table that forces row security, whose
+/// policy hides its rows from the owner, still checks the rows (with the
+/// forcing lifted for it); a view rebuilt without a column that had a
+/// comment and a privilege comes back without them, and the down SQL too.
+#[tokio::test]
+async fn foreign_keys_to_forced_row_security_and_views_losing_kept_columns() {
+    let server = TestServer::start().await;
+    let before = server.create_database("real_world_forced_before").await;
+    let after = server.create_database("real_world_forced_after").await;
+    let setup = "CREATE SCHEMA shop;
+        CREATE TABLE shop.account (id int PRIMARY KEY, name text);
+        CREATE TABLE shop.payment (account_id int);
+        INSERT INTO shop.account VALUES (1, 'one');
+        INSERT INTO shop.payment VALUES (1);
+        ALTER TABLE shop.account ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;
+        CREATE POLICY account_hidden ON shop.account USING (false);";
+    let before_owner = as_owner_role(&before).await;
+    let after_owner = as_owner_role(&after).await;
+    execute(
+        &before,
+        &before_owner(&format!(
+            "{setup}
+             CREATE VIEW shop.names AS SELECT id, name FROM shop.account;
+             COMMENT ON COLUMN shop.names.name IS 'the name';
+             GRANT SELECT (name) ON shop.names TO PUBLIC;
+             COMMENT ON COLUMN shop.names.id IS 'the id';"
+        )),
+    )
+    .await
+    .unwrap();
+    execute(
+        &after,
+        &after_owner(&format!(
+            "{setup}
+             ALTER TABLE shop.payment ADD FOREIGN KEY (account_id) REFERENCES shop.account (id) NOT VALID;
+             ALTER TABLE shop.payment VALIDATE CONSTRAINT payment_account_id_fkey;
+             CREATE VIEW shop.names AS SELECT id FROM shop.account;
+             COMMENT ON COLUMN shop.names.id IS 'the id';"
+        ))
+        .replace(
+            "ALTER TABLE shop.account ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;",
+            "ALTER TABLE shop.account ENABLE ROW LEVEL SECURITY;",
+        )
+        .replace(
+            "ALTER TABLE shop.payment VALIDATE CONSTRAINT payment_account_id_fkey;",
+            "ALTER TABLE shop.payment VALIDATE CONSTRAINT payment_account_id_fkey;
+             ALTER TABLE shop.account FORCE ROW LEVEL SECURITY;",
+        ),
+    )
+    .await
+    .unwrap();
+    let (original, desired) = (capture(&before).await, capture(&after).await);
+    let diff = SchemaDiff::new(original.clone(), desired.clone()).generate(&SchemaDiffOptions::default()).unwrap();
+    assert!(diff.manual.is_empty(), "{:?}", diff.manual);
+    for sql in &diff.up {
+        execute(&before, &before_owner(sql)).await.unwrap_or_else(|error| panic!("{error}\n{}", diff.up.join("\n")));
+    }
+    let comparison = desired.compare(&capture(&before).await);
+    assert!(comparison.is_identical(), "{}\n{}", comparison.summary(10), diff.up.join("\n"));
+    let mut connection = before.connect().await;
+    let comment: Option<String> = sqlx::query_scalar("SELECT col_description('shop.names'::regclass, 1)")
+        .fetch_one(&mut connection)
+        .await
+        .unwrap();
+    before.close(connection).await;
+    assert_eq!(comment.as_deref(), Some("the id"));
+    for sql in &diff.down {
+        execute(&before, &before_owner(sql)).await.unwrap_or_else(|error| panic!("{error}\n{}", diff.down.join("\n")));
+    }
+    let comparison = original.compare(&capture(&before).await);
+    assert!(comparison.is_identical(), "{}\n{}", comparison.summary(10), diff.down.join("\n"));
 }

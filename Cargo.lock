@@ -2156,7 +2156,7 @@ dependencies = [
 
 [[package]]
 name = "sqlx-schema"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "clap",
@@ -2176,7 +2176,7 @@ dependencies = [
 
 [[package]]
 name = "sqlx-schema-cli"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "clap",
  "sqlx-schema-layout",
@@ -2184,7 +2184,7 @@ dependencies = [
 
 [[package]]
 name = "sqlx-schema-example"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "serde",
  "sha2",
@@ -2196,7 +2196,7 @@ dependencies = [
 
 [[package]]
 name = "sqlx-schema-layout"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "sha2",
  "toml_edit",
@@ -2204,7 +2204,7 @@ dependencies = [
 
 [[package]]
 name = "sqlx-schema-macros"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "sqlx-schema-layout",
  "trybuild",

@@ -300,10 +300,12 @@ async fn a_cycle_through_a_domain_default_is_broken_by_setting_it_later() {
 
 /// A `BEGIN ATOMIC` function (PostgreSQL 14+) reading a table, called by
 /// the table's generated column or partition key, makes a cycle that
-/// nothing added later breaks (a column default calling it too is no way
-/// out): rendering says so instead of returning SQL that fails.
+/// nothing added later breaks (and `pg_dump` cannot restore): the function
+/// is created first as a placeholder and replaced once the table exists.
+/// The rendered SQL builds the same schema, and a generated migration
+/// creating it all runs up and back down.
 #[tokio::test]
-async fn a_cycle_through_a_generated_column_or_partition_key_is_refused() {
+async fn a_cycle_through_a_generated_column_or_partition_key_is_broken_by_a_placeholder_function() {
     let server = TestServer::start().await;
     if server.major_version().await < 14 {
         return;
@@ -313,27 +315,80 @@ async fn a_cycle_through_a_generated_column_or_partition_key_is_refused() {
             "generated",
             "CREATE TABLE public.t (x int);
              CREATE FUNCTION public.f() RETURNS int LANGUAGE sql IMMUTABLE BEGIN ATOMIC SELECT count(*)::int FROM public.t; END;
+             ALTER TABLE public.t ADD COLUMN g int GENERATED ALWAYS AS (x + public.f()) STORED;",
+        ),
+        (
+            "generated_and_default",
+            "CREATE TABLE public.t (x int);
+             CREATE FUNCTION public.f() RETURNS int LANGUAGE sql IMMUTABLE BEGIN ATOMIC SELECT count(*)::int FROM public.t; END;
              ALTER TABLE public.t ADD COLUMN g int GENERATED ALWAYS AS (x + public.f()) STORED,
                  ADD COLUMN d int DEFAULT public.f();",
-            "function public.f()",
         ),
         (
             "partition_key",
             "SET check_function_bodies = off;
              CREATE FUNCTION public.f(v int) RETURNS int LANGUAGE sql IMMUTABLE AS '';
              CREATE TABLE public.t (x int, d int DEFAULT public.f(1)) PARTITION BY RANGE (public.f(x));
+             CREATE TABLE public.t_low PARTITION OF public.t FOR VALUES FROM (0) TO (100);
              CREATE OR REPLACE FUNCTION public.f(v int) RETURNS int LANGUAGE sql IMMUTABLE
                  BEGIN ATOMIC SELECT v + (SELECT count(*)::int FROM public.t); END;",
-            "function public.f(integer)",
+        ),
+        (
+            // Evaluated while the table is created (an immutable call with
+            // constant arguments): a null would make the key a constant.
+            "partition_key_constant_call",
+            "SET check_function_bodies = off;
+             CREATE FUNCTION public.f() RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1';
+             CREATE TABLE public.t (x int) PARTITION BY RANGE ((x + public.f()));
+             CREATE OR REPLACE FUNCTION public.f() RETURNS int LANGUAGE sql IMMUTABLE
+                 BEGIN ATOMIC SELECT count(*)::int FROM public.t; END;",
+        ),
+        (
+            // Reached through another function, returning an array: the
+            // placeholder returns '{}', not null, so `x + g()` is no constant.
+            "partition_key_through_a_function",
+            "SET check_function_bodies = off;
+             CREATE FUNCTION public.f() RETURNS integer[] LANGUAGE sql IMMUTABLE AS 'SELECT ARRAY[1]';
+             CREATE FUNCTION public.g() RETURNS integer LANGUAGE sql IMMUTABLE BEGIN ATOMIC SELECT (public.f())[1]; END;
+             CREATE TABLE public.t (x integer) PARTITION BY RANGE ((x + public.g()));
+             CREATE OR REPLACE FUNCTION public.f() RETURNS integer[] LANGUAGE sql IMMUTABLE
+                 BEGIN ATOMIC SELECT ARRAY[count(*)::int] FROM public.t; END;",
+        ),
+        (
+            // Evaluated while the table is created: a zero would divide by zero.
+            "partition_key_dividing_by_the_call",
+            "SET check_function_bodies = off;
+             CREATE FUNCTION public.h() RETURNS integer LANGUAGE sql IMMUTABLE AS 'SELECT 7';
+             CREATE TABLE public.t (x integer) PARTITION BY RANGE ((x + 100 / public.h()));
+             CREATE OR REPLACE FUNCTION public.h() RETURNS integer LANGUAGE sql IMMUTABLE
+                 BEGIN ATOMIC SELECT 7 + count(*)::int FROM public.t; END;",
         ),
     ];
-    for (name, sql, function) in cases {
-        let source = server.create_database(&format!("schema_model_unbreakable_{name}")).await;
+    for (name, sql) in cases {
+        let source = server.create_database(&format!("schema_model_placeholder_{name}")).await;
+        let copy = server.create_database(&format!("schema_model_placeholder_{name}_copy")).await;
+        let migrated = server.create_database(&format!("schema_model_placeholder_{name}_migrated")).await;
         execute(&source, sql).await;
-        let cycle = capture(&source).await.render_sql().unwrap_err();
-        let mut objects = cycle.objects.clone();
-        objects.sort();
-        assert_eq!(objects, [function.to_owned(), "table public.t".to_owned()], "{name}: {cycle}");
+        let schema = capture(&source).await;
+        let empty = capture(&copy).await;
+        let rendered = schema.without(&empty).render_sql().unwrap();
+        assert!(rendered.sql.contains("$placeholder$BEGIN RETURN "), "{name}: {}", rendered.sql);
+        execute(&copy, &rendered.sql).await;
+        let comparison = schema.compare(&capture(&copy).await);
+        assert!(comparison.is_identical(), "{name}: {}\n\n{}", comparison.summary(20), rendered.sql);
+        // As a generated migration runs: each file commits on its own.
+        let diff = SchemaDiff::new(empty.clone(), schema.clone()).generate(&SchemaDiffOptions::default()).unwrap();
+        assert!(diff.manual.is_empty() && diff.down_manual.is_empty(), "{name}: {:?}", diff.manual);
+        for file in &diff.up {
+            execute(&migrated, file).await;
+        }
+        let comparison = schema.compare(&capture(&migrated).await);
+        assert!(comparison.is_identical(), "{name} up: {}\n\n{}", comparison.summary(20), diff.up.join("\n"));
+        for file in &diff.down {
+            execute(&migrated, file).await;
+        }
+        let comparison = empty.compare(&capture(&migrated).await);
+        assert!(comparison.is_identical(), "{name} down: {}\n\n{}", comparison.summary(20), diff.down.join("\n"));
     }
 }
 
@@ -359,4 +414,24 @@ async fn a_materialized_view_holding_rows_or_not_is_no_schema_difference() {
         let diff = SchemaDiff::new(current.clone(), desired.clone()).generate(&SchemaDiffOptions::default()).unwrap();
         assert!(diff.is_empty(), "{:?}\n{:?}", diff.up, diff.down);
     }
+}
+
+/// What a generated column's expression calls is the column's need on
+/// every version (PostgreSQL 13 and 14 record it on the column, later
+/// versions on its default expression), so the function is created first.
+#[tokio::test]
+async fn a_generated_column_needs_the_function_its_expression_calls() {
+    let server = TestServer::start().await;
+    let source = server.create_database("schema_model_generated_needs").await;
+    execute(
+        &source,
+        "CREATE FUNCTION public.doubled(v integer) RETURNS integer LANGUAGE sql IMMUTABLE AS 'SELECT v * 2';
+         CREATE TABLE public.t (x integer, g integer GENERATED ALWAYS AS (public.doubled(x)) STORED);",
+    )
+    .await;
+    let schema = capture(&source).await;
+    let table = schema.tables.iter().find(|table| table.name.name == "t").unwrap();
+    let need = "function public.doubled(integer)".to_owned();
+    assert!(table.depends_on.contains(&need), "{:?}", table.depends_on);
+    assert_eq!(table.defaults_depend_on.get("g"), Some(&vec![need]), "{:?}", table.defaults_depend_on);
 }

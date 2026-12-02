@@ -497,10 +497,40 @@ and generating migrations (27).
     exists. Only when the table or domain then needs nothing still missing
     (its own needs, from column types and a partition key, are kept apart
     too): a partition key or generated column calling the function cannot
-    be added later (a column added later would change the column order),
-    so such a cycle is refused (`DependencyCycle`, naming its objects) by
-    rendering, `adopt` and `generate` (when all its objects are new)
-    instead of producing SQL that fails. Materialized views are created
+    be added later (a column added later would change the column order).
+    There a function of the cycle is created first as a placeholder: its
+    `pg_get_functiondef` header (name, parameters, result), `LANGUAGE
+    plpgsql IMMUTABLE` and a body returning a fixed value of its result
+    type (PL/pgSQL is never inlined, so a partition key calling it is no
+    constant expression). PostgreSQL evaluates an immutable call with
+    constant arguments while creating the table, so the value is not null
+    where one is known: `1` for numbers and `'1'` for text (rather than
+    zero or empty: a key dividing by it, or casting it, still builds),
+    `false`, `'epoch'`, `'{}'` for arrays and multiranges, `'empty'` for
+    ranges, `'null'` for JSON, an enum's first label, a domain's base
+    type's value when the domain has no checks. With null, `x + f()` in a
+    partition key would fold into a constant, which PostgreSQL refuses. The
+    function chosen is preferably one a table of the cycle calls itself, so
+    what PostgreSQL evaluates is the placeholder's own value, not what a
+    real function makes of another's (`(f())[1]` of `'{}'` is null). For
+    another result type the placeholder returns null, and when the schema
+    has a partitioned table the cycle stays refused. No value suits every
+    expression (`1 / (f() - 1)` fails for `1`; the original schema was
+    built with some value its author chose), so a key or generated column
+    whose constant part fails for the placeholder's value makes the
+    rendered SQL fail, which building it on a scratch database reports.
+    A bare `RETURN` where
+    the result is void, a set or `OUT` parameters. Its real definition
+    replaces it with `CREATE OR REPLACE`
+    once the table exists. `pg_dump` (14-18) cannot restore such a schema:
+    it writes the table before the function, or the generated column as a
+    default. A generated migration's down SQL puts the placeholder back
+    before dropping the table (the real body would hold on to it), then
+    drops the function. Only a cycle no placeholder breaks either (the
+    function's own signature names what is missing) is refused
+    (`DependencyCycle`, naming its objects) by rendering, `adopt` and
+    `generate` (when all its objects are new) instead of producing SQL
+    that fails. Materialized views are created
     `WITH NO DATA` and refreshed at the end, as `pg_dump` does (a function
     their query calls may read a view created later, and a function body
     leaves no dependency), each after the materialized views it may read:
@@ -636,7 +666,8 @@ and generating migrations (27).
     since PostgreSQL refuses the change while they exist and their new
     definitions may need it. Generated: new objects and columns, defaults
     and nullability, `varchar`/`numeric` widening (no rewrite), enum labels
-    (added in place; removed or reordered by rebuilding the type), attributes added at the end of a composite type,
+    (added in place; removed or reordered by rebuilding the type), composite type attributes (added at
+    the end in place, otherwise by rebuilding the type),
     identity kind and options, replica identities of tables and
     materialized views (set after a new index they use is built), sequence options, functions whose result or
     parameters change (dropped and created when nothing uses them), and
@@ -677,12 +708,88 @@ and generating migrations (27).
     named `..._not_null` and keep the name through a column rename); then their validation and
     `SET NOT NULL`, which a validated check spares its scan. Not for
     partitioned tables or partitions, where PostgreSQL refuses these.
+    A domain is rebuilt the same way (`recreate_type` takes the root type's
+    key and its new `CREATE` statement) when PostgreSQL cannot change it in
+    place: its base type or collation changes, or a check or `NOT NULL` is
+    added while a stored column (of a table or materialized view, in the
+    schema before or after) holds it in a container: an array of it or of a
+    type built on it, a composite type or a table's row type with it, a
+    domain over such an array (`held_in_containers`; `ALTER DOMAIN ... ADD
+    CONSTRAINT`, `VALIDATE` and `SET NOT NULL` refuse that, a container no
+    column stores does not count). A check added `NOT VALID` stays in place
+    (PostgreSQL allows it, and moving the columns would check the rows).
+    A table whose row type a stored column holds (directly, in an array,
+    or through a composite type or domain built on it: `row_type_users`)
+    cannot have a column's type changed at all, so such a rebuild is left
+    to a person. A rebuilt domain gets its `NOT VALID` checks only after the
+    columns have moved, as the move through the new domain would check the
+    rows they skip. A materialized view's column types are not in the
+    model, so one depending on a type built on the domain counts as
+    holding it (at worst a needless rebuild). Each
+    direction decides on its own (`domain_needs_rebuild`): dropping a check
+    works in place, adding it back in the down SQL rebuilds.
+    A composite type's attributes added at the end are added in place (and
+    dropped in place by the down SQL: PostgreSQL allows both while columns
+    use the type); dropping, reordering or retyping them rebuilds it the
+    same way (PostgreSQL refuses `ALTER ATTRIBUTE ... TYPE` while a column
+    uses the type and cannot reorder). Text would map attributes by
+    position, so each composite type the rebuild renames aside gets a
+    temporary `pg_temp` PL/pgSQL function building the new value by name,
+    one field assignment each (`value."a" := ($1)."a"`, always quoted, as
+    PL/pgSQL before 14 cannot assign to a field named like one of its own
+    reserved words; an attribute only the new type has stays unset, so a
+    `NOT NULL` domain is not checked, unless no attribute is kept: then they
+    are set to `NULL` so a row of `NULL`s stays a row; `STRICT` so `NULL`
+    stays `NULL`): an assignment converts as storing a value does,
+    so a value too long for a `varchar(n)` fails where an explicit `CAST`
+    would cut it. An assignment cast uses it (`CompositeShapes`,
+    `conversion_cast`): columns
+    move `USING column::new_type`, and PostgreSQL applies the cast inside
+    arrays, through domains over it (a domain converts as its base type)
+    and, through the attribute casts, in composite types holding it; a
+    generated column of it needs no extra cast. A dropped attribute's values
+    are lost and a retyped one's are cast (failing for a value that does not
+    convert): the notes name them, as moving or converting values that must
+    be kept is what a migration's code step is for (data conversion and
+    clean-up, not schema changes). Views and routines the migration creates or changes that
+    need the type or a table holding it may read a new attribute, so they
+    (and what needs them) are created after the rebuild
+    (`Phase::CreateAfterRebuild`, `Steps::needing`; a changed routine is
+    dropped first, like a rebuilt view) and the rebuild leaves them out;
+    the down SQL drops them before rebuilding the type back, which runs in
+    the same step (`PendingRebuild::undo`), so the originals it restores
+    afterwards read the old attributes. Composite types rebuilt one after
+    another (one holding the other) see the earlier ones' new definitions.
+    Left to a person (`composite_conflict`), as nothing else the migration
+    adds can be ordered around the rebuild, and the down SQL's rebuild back
+    creates the desired definitions with the old attributes: a domain's
+    check or default, or a table's default, generated expression,
+    constraint, index, trigger or policy, naming the type (`ROW(...)::type`
+    maps by position; a typed `NULL` is fine) or an attribute only one side
+    has, on what holds the type or reading what does (a policy's subquery);
+    and anything but a view or routine, an index, trigger or policy
+    included (`parts_depend_on`), that needs one created after the rebuild
+    (a default calling such a routine).
+    An attribute both sides have with the same type is safe to name: what
+    is set again after the columns move is parsed against the new type. One
+    whose type or collation changes is safe only in a definition the
+    migration leaves unchanged (valid against both types); a new or changed
+    one is added before the rebuild, and the rebuild back re-parses it
+    against the old type. Views and routines reading the type through a
+    routine taking or returning it, or through other views and routines
+    (unchanged ones included), wait for the rebuild too. A rebuild (or the
+    down SQL's rebuild back) keeping no attribute while a new one is of a
+    `NOT NULL` domain is left to a person: every value would become a row
+    of `NULL`s the domain refuses. A new attribute of such a domain left
+    unset (others kept) holds `NULL` in existing values, as one added in
+    place does; a later rebuild keeping it fails on those values until a
+    code step fills them.
     Removing or reordering enum labels rebuilds the type at the end of the
     direction, when the schema is otherwise the target one (rename the old
     type, create the new one, move columns through text, drop the old one;
     what is left to a person is still there, so tables, columns, domains
     and composite types dropped by hand, column types changed by hand,
-    composite types whose attributes change by hand and domains whose base
+    composite types not yet rebuilt and domains whose base
     type or collation changes by hand count as they are in the database),
     dropping and recreating what blocks a column's type change: on the
     tables with a column of the type, their views, policies, triggers,
@@ -698,13 +805,84 @@ and generating migrations (27).
     in its first file, and a rebuild with the old labels runs last, after
     the originals are restored, so an added label is undone too (only when
     the up SQL rebuilt the type does its down SQL add removed labels back).
-    Domains, composite types and partitioned tables using the enum,
-    functions using it or depending on its tables, and generated columns on
-    those tables leave the rebuild to a person. Materialized views the
-    rebuild drops are created again with data in creation order, not
-    through `render::refreshes` (a documented limit: one reading another
-    through a function can fail, which the check of the generated SQL
-    shows, and an unpopulated one ends up filled). Before
+    Domains and composite types built on the enum (directly or through each
+    other) are rebuilt with it: every old type is renamed aside first, the
+    new ones are created from their definitions (which then name the new
+    types), columns move through text (`::text::`, also for arrays and
+    composites), and the old types are dropped, those built on others first.
+    A partitioned table's column changes on all its partitions (its indexes
+    are created again without `ON ONLY`; a partition counts as having its
+    root table's columns, which the model lists on the root only, so its own
+    views, policies, triggers, readers and a sub-partition key are found);
+    PostgreSQL refuses the change for
+    a partition key column, so a key using the enum is left to a person.
+    Routines whose needs reach these types or their tables (a signature, a
+    `BEGIN ATOMIC` body), and views and routines on those, are dropped and
+    created again, with the defaults, checks, indexes, triggers and
+    policies on any table that call them or read such a view (by name: an
+    index, trigger or policy records no needs of its own). Everything the
+    rebuild drops is ordered by its needs among them (`in_dependency_order`):
+    dropped in reverse before the types change, created after. A generated
+    column on the tables, or calling such a routine, blocks the type change
+    (PostgreSQL 13-18 refuse to change a column a generated column reads,
+    and a generated column cannot move `USING` an expression). From
+    PostgreSQL 17 on (the server version the starting schema was read
+    from: for `generate` the scratch server, which should be of
+    production's major version) its
+    expression is set aside (`SET EXPRESSION AS (NULL::type)`) as a rebuild
+    item and set again after; one of the types themselves moves through a
+    temporary `CREATE CAST (old AS new) WITH INOUT AS ASSIGNMENT`, dropped
+    before the old types (PostgreSQL ignores casts to a domain, so one of a
+    domain stays with a person). Before 17 they are left to a person. A
+    domain's check or default calling a rebuilt routine is dropped and
+    added again around it as a rebuild item (a domain rebuilt itself is
+    created without them, before the routines); a check whose domain an
+    array or composite type holds cannot be added back, so that is left to
+    a person, as is a partition key using the types or calling a rebuilt routine (PostgreSQL
+    refuses to change a key column). With `SchemaDiff::allow_table_rewrite`
+    (`generate --allow-table-rewrite`; off by default, as copying a large
+    table under an exclusive lock is a decision for a person) such a
+    table's partition tree is rewritten instead, as one rebuild item:
+    dropping it saves what it keeps, releases the sequences it owns and
+    renames the tables aside; creating it creates them again bare
+    (`render::create_table`), copies every row through the root (`::text::`
+    for the changing types, `OVERRIDING SYSTEM VALUE` for an identity
+    column, generated columns computed again) with row security disabled on
+    the old root first (its policies would filter the copy, for its owner
+    too when forced, and the rows would be lost with the old table), sets
+    each identity sequence where the old one was (`pg_sequences`; the old
+    sequence is renamed aside before the new table is created, so the new
+    one takes its name, privileges and comment), drops the old tables
+    (freeing the index and constraint names), then adds constraints, indexes,
+    replica identity, triggers, row security and policies, owns the
+    sequences again and restores owner, privileges and comments. Its
+    foreign keys and those referencing it are items of their own, created
+    once both ends exist; views and routines reading it are rebuilt. The
+    old types are dropped only after every item is created again, as the
+    old tables use them until the copy. A generated foreign key (added or
+    validated) that references a table forcing row security runs with that
+    forcing lifted around it (`foreign_key_checked`, checked at run time):
+    PostgreSQL checks the rows against the referenced table as its owner,
+    and a policy hiding rows from the owner would make the check fail. Materialized views the
+    rebuild drops are created `WITH NO DATA` and filled at the end of the
+    rebuild through `render::refreshes` (each after those it may read, also
+    through a function; one that held no rows stays empty). Owners,
+    privileges and comments are not in the model, but a generated migration
+    keeps them for what it drops and creates again (views and routines
+    rebuilt around a change, a function whose header changes, what an enum
+    rebuild recreates, the types included): before the drop it records them
+    in a temporary table of the file's transaction (`KeptObject::save`,
+    `ON COMMIT DROP`, created at the start of the file), after the creation
+    a `DO` block applies them (`KeptObject::restore`): unless the new
+    object's ACL already equals the old one, it revokes what the new object
+    grants (its defaults, `PUBLIC` included) and grants the old ACL exactly
+    (`aclexplode`, grant options too), then column privileges and comments,
+    and last the owner (`ALTER ... OWNER TO` moves the migration role's
+    grants to it); a column the new object no longer has (a rebuilt view)
+    is skipped. Comments on constraints, indexes, triggers and policies
+    the rebuild or a rewrite drops and creates again are kept the same way
+    (`KeptComment`). The values come from the database migrated, not from the
+    schema `generate` read, so production's own grants survive. Before
     anything is written, the up SQL runs on a fresh build and the schema is
     compared with the desired one, and the down SQL must restore the
     build's schema; when work is left to a person, what is left may differ
